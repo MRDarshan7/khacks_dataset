@@ -1,0 +1,187 @@
+{
+  "bundle_id": "bundle_a_unpartitioned_estate",
+  "case_name": "Hero Demo Case \u2014 Unpartitioned Ancestral Estate with Deceased Pattadar & Area Drift",
+  "case_type": "UNPARTITIONED_ESTATE",
+  "jurisdiction": {
+    "state": "Tamil Nadu",
+    "district": "Chengalpattu",
+    "taluk": "Tambaram",
+    "village": "Madambakkam",
+    "sro": "SRO Tambaram"
+  },
+  "loan_application_context": {
+    "applicant_name": "S. Raghavan",
+    "requested_loan_inr": 2500000,
+    "loan_purpose": "Agri-Enterprise Term Loan Against Land Collateral",
+    "temenos_product_code": "TEM-AGRI-SEC-01"
+  },
+  "canonical_property": {
+    "old_survey_number": null,
+    "survey_number": "142/3B",
+    "patta_number": "814",
+    "extent_acres": 1.33,
+    "deed_extent_acres": 1.4,
+    "extent_hectares": 0.538,
+    "boundaries": {
+      "north": "Survey No. 142/3A",
+      "south": "Survey No. 142/4",
+      "east": "Survey No. 143/1",
+      "west": "Survey No. 141/2"
+    }
+  },
+  "legal_heirs": [
+    {
+      "name": "S. Raghavan",
+      "relationship": "Son (Loan Applicant)",
+      "status": "LIVING_RESIDENT",
+      "consent_obtained": true
+    },
+    {
+      "name": "S. Prakash",
+      "relationship": "Son",
+      "status": "LIVING_RESIDENT",
+      "consent_obtained": true
+    },
+    {
+      "name": "S. Kavitha",
+      "relationship": "Daughter",
+      "status": "LIVING_RESIDENT",
+      "consent_obtained": true
+    },
+    {
+      "name": "D. Meenakshi",
+      "relationship": "Daughter",
+      "status": "LIVING_ABSENT_OVERSEAS",
+      "consent_obtained": false,
+      "notes": "Residing in Singapore; omitted from 2012 oral family split."
+    }
+  ],
+  "documents": [
+    {
+      "filename": "01_sale_deed_1994.pdf",
+      "doc_type": "SALE_DEED",
+      "issue_date": "1994-07-14",
+      "key_claims": {
+        "doc_no": "1482/1994",
+        "vendee": "K. Subramanian",
+        "survey_no": "142/3B",
+        "extent_acres": 1.4
+      }
+    },
+    {
+      "filename": "02_taluk_patta_chitta_2025.pdf",
+      "doc_type": "PATTA_CHITTA",
+      "issue_date": "2025-11-18",
+      "key_claims": {
+        "patta_no": "814",
+        "pattadar": "K. Subramaniyan",
+        "survey_no": "142/3B",
+        "extent_acres": 1.33,
+        "mutated": false
+      }
+    },
+    {
+      "filename": "03_vao_adangal_handwritten_note.png",
+      "doc_type": "VAO_ADANGAL",
+      "issue_date": "2025-12-04",
+      "key_claims": {
+        "oral_split_year": 2012,
+        "legal_heirs_total": 4,
+        "absent_heirs": 1,
+        "unpaid_kist_inr": 420
+      }
+    },
+    {
+      "filename": "04_subregistrar_ec_1990_2026.pdf",
+      "doc_type": "ENCUMBRANCE_CERTIFICATE",
+      "issue_date": "2026-04-10",
+      "key_claims": {
+        "partition_deed_found": false,
+        "active_mortgage_doc": "3915/2008",
+        "mortgagee": "Tambaram PACCS"
+      }
+    },
+    {
+      "filename": "05_fmb_boundary_sketch.png",
+      "doc_type": "FMB_SKETCH",
+      "issue_date": "2025-11-18",
+      "key_claims": {
+        "survey_no": "142/3B",
+        "extent_hectares": 0.538,
+        "extent_acres": 1.33
+      }
+    }
+  ],
+  "discrepancies": [
+    {
+      "discrepancy_id": "DISC-A-01",
+      "category": "UNMUTATED_DECEASED_PATTADAR",
+      "severity": "CRITICAL",
+      "summary": "Taluk Patta No. 814 (2025) still stands in deceased grandfather K. Subramaniyan's name (expired 12-03-2011) with no legal heir mutation.",
+      "conflicting_sources": [
+        "02_taluk_patta_chitta_2025.pdf",
+        "03_vao_adangal_handwritten_note.png"
+      ],
+      "remediation_action": "Obtain Legal Heirship Certificate and process joint/individual Patta mutation via Tahsildar."
+    },
+    {
+      "discrepancy_id": "DISC-A-02",
+      "category": "AREA_EXTENT_DRIFT",
+      "severity": "HIGH",
+      "summary": "0.07-acre area drift: 1994 Sale Deed recites 1.40 Acres, whereas 2025 Patta, VAO Adangal, and FMB sketch record 1.33 Acres (0.53.8 Ha).",
+      "conflicting_sources": [
+        "01_sale_deed_1994.pdf",
+        "02_taluk_patta_chitta_2025.pdf",
+        "05_fmb_boundary_sketch.png"
+      ],
+      "remediation_action": "Commission Taluk Surveyor demarcation under TN Survey & Boundaries Act, 1923 and cap valuation at 1.33 Acres."
+    },
+    {
+      "discrepancy_id": "DISC-A-03",
+      "category": "NAME_SPELLING_MISMATCH",
+      "severity": "MEDIUM",
+      "summary": "Pattadar name spelling mismatch: 'K. Subramanian' in 1994 Sale Deed & EC vs 'K. Subramaniyan' in 2025 Patta & VAO Adangal.",
+      "conflicting_sources": [
+        "01_sale_deed_1994.pdf",
+        "04_subregistrar_ec_1990_2026.pdf",
+        "02_taluk_patta_chitta_2025.pdf"
+      ],
+      "remediation_action": "Submit identity/one-and-the-same affidavit and reconcile spelling during Patta mutation."
+    },
+    {
+      "discrepancy_id": "DISC-A-04",
+      "category": "ABSENT_CO_HEIR_UNPARTITIONED",
+      "severity": "CRITICAL",
+      "summary": "1 absent co-heir (D. Meenakshi, Singapore) among 4 legal heirs; VAO notes an informal 2012 oral family split, while EC 1990-2026 shows no registered Partition Deed (plus an uncancelled 2008 PACCS mortgage Doc 3915/2008).",
+      "conflicting_sources": [
+        "03_vao_adangal_handwritten_note.png",
+        "04_subregistrar_ec_1990_2026.pdf"
+      ],
+      "remediation_action": "Execute registered Partition/Release Deed with all 4 legal heirs (including POA from D. Meenakshi), clear kist arrears, and register Discharge Receipt for Doc 3915/2008."
+    }
+  ],
+  "supporting_encumbrance_risks": [
+    {
+      "doc_no": "3915/2008",
+      "nature": "Simple Mortgage (Tambaram PACCS, Rs. 3,50,000)",
+      "status": "UNCANCELLED_IN_EC",
+      "note": "No Discharge Receipt registered in 04_subregistrar_ec_1990_2026.pdf; kist arrears Rs. 420 pending."
+    }
+  ],
+  "expected_outcome": {
+    "discrepancy_count": 4,
+    "collateral_status": "COLLATERAL_HOLD",
+    "bankability_score": 34,
+    "temenos_collateral_bridge": {
+      "collateralDecision": "HOLD",
+      "riskGrade": "D-HOLD",
+      "ltvCapPercent": 0,
+      "blockingConditions": [
+        "Unmutated deceased pattadar (Patta 814)",
+        "Absent 4th co-heir / missing registered Partition Deed",
+        "0.07-acre extent drift & pattadar spelling mismatch",
+        "Uncancelled 2008 cooperative mortgage (Doc 3915/2008)"
+      ]
+    }
+  }
+}
