@@ -2,6 +2,10 @@
   "bundle_id": "bundle_b_boundary_drift",
   "case_name": "Resurvey & FMB Boundary Conflict Case",
   "case_type": "BOUNDARY_DRIFT",
+  "language_detected": [
+    "ta",
+    "en"
+  ],
   "jurisdiction": {
     "state": "Tamil Nadu",
     "district": "Kancheepuram",

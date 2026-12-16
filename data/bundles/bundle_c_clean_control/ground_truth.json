@@ -2,6 +2,10 @@
   "bundle_id": "bundle_c_clean_control",
   "case_name": "Clean Title Control Case \u2014 Fully Mutated & Unencumbered",
   "case_type": "CLEAN_CONTROL",
+  "language_detected": [
+    "ta",
+    "en"
+  ],
   "jurisdiction": {
     "state": "Tamil Nadu",
     "district": "Thiruvallur",

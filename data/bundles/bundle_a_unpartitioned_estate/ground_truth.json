@@ -2,6 +2,10 @@
   "bundle_id": "bundle_a_unpartitioned_estate",
   "case_name": "Hero Demo Case \u2014 Unpartitioned Ancestral Estate with Deceased Pattadar & Area Drift",
   "case_type": "UNPARTITIONED_ESTATE",
+  "language_detected": [
+    "ta",
+    "en"
+  ],
   "jurisdiction": {
     "state": "Tamil Nadu",
     "district": "Chengalpattu",

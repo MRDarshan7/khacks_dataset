@@ -14,11 +14,14 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import freetype
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 import numpy as np
+import uharfbuzz as hb
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
@@ -60,6 +63,196 @@ FONTS = {
     "hand": lambda s: load_font(["Inkfree.ttf", "segoepr.ttf", "segoesc.ttf", "comic.ttf"], s),
     "hand_b": lambda s: load_font(["segoeprb.ttf", "segoescb.ttf", "Inkfree.ttf"], s),
 }
+
+
+# ---------------------------------------------------------------------------
+# HarfBuzz + FreeType Bilingual Tamil & Latin Text Shaping Engine
+# ---------------------------------------------------------------------------
+def has_tamil(text: str) -> bool:
+    return any("\u0B80" <= ch <= "\u0BFF" for ch in text)
+
+
+def _font_is_bold(font: Optional[ImageFont.FreeTypeFont]) -> bool:
+    if font is None:
+        return False
+    try:
+        return "Bold" in str(font.getname())
+    except Exception:
+        return False
+
+
+class TamilFontEngine:
+    """HarfBuzz + FreeType shaper using Windows Nirmala UI / Latha fonts for crisp Tamil ligatures."""
+
+    def __init__(self) -> None:
+        self.regular_path, self.regular_idx = self._find_font(bold=False)
+        self.bold_path, self.bold_idx = self._find_font(bold=True)
+        self._hb_cache: Dict[Tuple[bool, int], Tuple[hb.Font, freetype.Face]] = {}
+        self._blobs: Dict[Path, hb.Blob] = {}
+
+    def _find_font(self, bold: bool) -> Tuple[Path, int]:
+        candidates = (
+            [("NirmalaB.ttf", 0), ("Nirmala.ttc", 1), ("lathab.ttf", 0), ("Nirmala.ttf", 0), ("latha.ttf", 0)]
+            if bold
+            else [("Nirmala.ttf", 0), ("Nirmala.ttc", 0), ("latha.ttf", 0)]
+        )
+        for fname, idx in candidates:
+            fp = FONTS_DIR / fname
+            if fp.exists():
+                return fp, idx
+        raise FileNotFoundError("No Tamil TrueType font found in C:\\Windows\\Fonts (expected Nirmala.ttc / Nirmala.ttf / latha.ttf)")
+
+    def _get_faces(self, bold: bool, size: int) -> Tuple[hb.Font, freetype.Face]:
+        key = (bold, size)
+        if key not in self._hb_cache:
+            path, idx = (self.bold_path, self.bold_idx) if bold else (self.regular_path, self.regular_idx)
+            if path not in self._blobs:
+                self._blobs[path] = hb.Blob.from_file_path(str(path))
+            hb_face = hb.Face(self._blobs[path], idx)
+            hb_font = hb.Font(hb_face)
+            hb_font.scale = (size * 64, size * 64)
+            ft_face = freetype.Face(str(path), index=idx)
+            ft_face.set_pixel_sizes(0, size)
+            self._hb_cache[key] = (hb_font, ft_face)
+        return self._hb_cache[key]
+
+    def shape(self, text: str, size: int, bold: bool = False):
+        hb_font, ft_face = self._get_faces(bold, size)
+        buf = hb.Buffer()
+        buf.add_str(text)
+        buf.guess_segment_properties()
+        hb.shape(hb_font, buf)
+        return ft_face, buf.glyph_infos, buf.glyph_positions
+
+    def measure(self, text: str, size: int, bold: bool = False) -> Tuple[int, int, int]:
+        if not text:
+            _, ft_face = self._get_faces(bold, size)
+            asc = ft_face.size.ascender >> 6
+            desc = -(ft_face.size.descender >> 6)
+            return 0, asc + desc, asc
+        ft_face, _, positions = self.shape(text, size, bold)
+        asc = ft_face.size.ascender >> 6
+        desc = -(ft_face.size.descender >> 6)
+        width = int(math.ceil(sum(p.x_advance for p in positions) / 64.0))
+        return width, asc + desc, asc
+
+    def render_rgba(
+        self,
+        text: str,
+        size: int,
+        bold: bool = False,
+        color: Tuple[int, int, int, int] = (20, 24, 30, 255),
+        pad_x: int = 4,
+        pad_y: int = 4,
+    ) -> Tuple[Image.Image, int]:
+        if len(color) == 3:
+            color = (color[0], color[1], color[2], 255)
+        ft_face, infos, positions = self.shape(text, size, bold)
+        asc = ft_face.size.ascender >> 6
+        desc = -(ft_face.size.descender >> 6)
+        adv_w = int(math.ceil(sum(p.x_advance for p in positions) / 64.0))
+        total_w = max(8, adv_w + pad_x * 2 + 6)
+        total_h = max(8, asc + desc + pad_y * 2 + 4)
+        canvas_arr = np.zeros((total_h, total_w, 4), dtype=np.uint8)
+
+        pen_x = float(pad_x)
+        pen_y = float(pad_y + asc)
+        for info, pos in zip(infos, positions):
+            ft_face.load_glyph(info.codepoint, freetype.FT_LOAD_RENDER)
+            slot = ft_face.glyph
+            bmp = slot.bitmap
+            w, h = bmp.width, bmp.rows
+            if w > 0 and h > 0:
+                arr = np.array(bmp.buffer, dtype=np.uint8).reshape((h, w))
+                gx = int(round(pen_x + pos.x_offset / 64.0 + slot.bitmap_left))
+                gy = int(round(pen_y - pos.y_offset / 64.0 - slot.bitmap_top))
+                x1, y1 = max(0, gx), max(0, gy)
+                x2, y2 = min(total_w, gx + w), min(total_h, gy + h)
+                if x2 > x1 and y2 > y1:
+                    src = arr[y1 - gy:y2 - gy, x1 - gx:x2 - gx].astype(np.float32) / 255.0
+                    dst = canvas_arr[y1:y2, x1:x2]
+                    alpha = src * (color[3] / 255.0)
+                    inv_a = 1.0 - alpha
+                    for c in range(3):
+                        dst[:, :, c] = np.clip(color[c] * alpha + dst[:, :, c] * inv_a, 0, 255).astype(np.uint8)
+                    dst[:, :, 3] = np.clip(dst[:, :, 3] + alpha * 255.0, 0, 255).astype(np.uint8)
+            pen_x += pos.x_advance / 64.0
+            pen_y -= pos.y_advance / 64.0
+
+        return Image.fromarray(canvas_arr, mode="RGBA"), pad_y
+
+
+TAMIL_ENGINE = TamilFontEngine()
+
+
+def measure_text_auto(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    bold: Optional[bool] = None,
+) -> Tuple[int, int]:
+    """Return (width, height) using HarfBuzz when Tamil is present, else Pillow textbbox."""
+    if has_tamil(text):
+        is_b = _font_is_bold(font) if bold is None else bold
+        w, h, _ = TAMIL_ENGINE.measure(text, int(font.size), bold=is_b)
+        return w, h
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def draw_text_auto(
+    img: Image.Image,
+    xy: Tuple[float, float],
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    fill: Tuple[int, ...],
+    bold: Optional[bool] = None,
+) -> None:
+    """Draw text onto an RGB or RGBA PIL image, using HarfBuzz shaping whenever Tamil is present."""
+    x, y = int(round(xy[0])), int(round(xy[1]))
+    if has_tamil(text):
+        is_b = _font_is_bold(font) if bold is None else bold
+        rgba_col = fill if len(fill) == 4 else (fill[0], fill[1], fill[2], 255)
+        patch, pad_y = TAMIL_ENGINE.render_rgba(text, int(font.size), bold=is_b, color=rgba_col, pad_x=2, pad_y=2)
+        if img.mode == "RGBA":
+            img.alpha_composite(patch, (x - 2, y - pad_y))
+        else:
+            img.paste(patch, (x - 2, y - pad_y), patch)
+    else:
+        d = ImageDraw.Draw(img)
+        d.text((x, y), text, fill=fill, font=font)
+
+
+def draw_centered_text_auto(
+    img: Image.Image,
+    cx: float,
+    y: float,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    fill: Tuple[int, ...],
+    bold: Optional[bool] = None,
+) -> None:
+    d = ImageDraw.Draw(img)
+    tw, _ = measure_text_auto(d, text, font, bold=bold)
+    draw_text_auto(img, (cx - tw / 2.0, y), text, font, fill, bold=bold)
+
+
+def fit_font_for_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font_fn,
+    start_size: int,
+    max_width: int,
+    min_size: int = 10,
+    bold: Optional[bool] = None,
+) -> ImageFont.FreeTypeFont:
+    """Shrink font size down to min_size if needed so text fits inside max_width."""
+    for sz in range(start_size, min_size - 1, -1):
+        f = font_fn(sz)
+        tw, _ = measure_text_auto(draw, text, f, bold=bold)
+        if tw <= max_width:
+            return f
+    return font_fn(min_size)
 
 
 # ---------------------------------------------------------------------------
@@ -240,30 +433,32 @@ def draw_circular_stamp(
     ink_rgba: Tuple[int, int, int, int] = (32, 54, 142, 195),
     tilt_deg: Optional[float] = None,
 ) -> Image.Image:
-    """Draw a distressed double-ring circular rubber stamp."""
+    """Draw a distressed double-ring circular rubber stamp (supports bilingual Tamil + English)."""
     if tilt_deg is None:
         tilt_deg = float(RNG.uniform(-6.0, 8.0))
-    size = radius * 2 + 50
+    size = radius * 2 + 56
     stamp = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(stamp)
     c = size // 2
 
     d.ellipse((c - radius, c - radius, c + radius, c + radius), outline=ink_rgba, width=5)
     d.ellipse((c - radius + 11, c - radius + 11, c + radius - 11, c + radius - 11), outline=ink_rgba, width=2)
-    d.line((c - radius + 18, c - 20, c + radius - 18, c - 20), fill=ink_rgba, width=2)
-    d.line((c - radius + 18, c + 20, c + radius - 18, c + 20), fill=ink_rgba, width=2)
+    d.line((c - radius + 18, c - 21, c + radius - 18, c - 21), fill=ink_rgba, width=2)
+    d.line((c - radius + 18, c + 21, c + radius - 18, c + 21), fill=ink_rgba, width=2)
 
-    f_sm = FONTS["sans_b"](max(13, int(radius * 0.145)))
-    f_md = FONTS["sans_b"](max(15, int(radius * 0.17)))
+    sm_max = max(12, int(radius * 0.145))
+    md_max = max(14, int(radius * 0.17))
+    inner_w_mid = int((radius - 18) * 1.65)
+    inner_w_band = int((radius - 20) * 1.24)
 
-    for txt, y_off, font in [
-        (top_text, -radius // 2 - 4, f_sm),
-        (center_text, 0, f_md),
-        (bottom_text, radius // 2 + 2, f_sm),
+    for txt, y_off, start_sz, max_w in [
+        (top_text, -radius // 2 - 4, sm_max, inner_w_band),
+        (center_text, 0, md_max, inner_w_mid),
+        (bottom_text, radius // 2 + 2, sm_max, inner_w_band),
     ]:
-        bbox = d.textbbox((0, 0), txt, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        d.text((c - tw // 2, c + y_off - th // 2), txt, fill=ink_rgba, font=font)
+        f = fit_font_for_width(d, txt, FONTS["sans_b"], start_sz, max_w, min_size=10, bold=True)
+        tw, th = measure_text_auto(d, txt, f, bold=True)
+        draw_text_auto(stamp, (c - tw / 2.0, c + y_off - th / 2.0), txt, f, ink_rgba, bold=True)
 
     stamp = _distress_stamp_alpha(stamp, drop_rate=0.25)
     stamp = stamp.rotate(tilt_deg, resample=Image.BICUBIC)
@@ -284,24 +479,29 @@ def draw_oval_sro_seal(
     ink_rgba: Tuple[int, int, int, int] = (128, 28, 42, 190),
     tilt_deg: Optional[float] = None,
 ) -> Image.Image:
-    """Draw a distressed SRO oval rubber seal."""
+    """Draw a distressed SRO oval rubber seal (supports bilingual Tamil + English)."""
     if tilt_deg is None:
         tilt_deg = float(RNG.uniform(-6.0, 8.0))
-    w, h = rx * 2 + 44, ry * 2 + 44
+    w, h = rx * 2 + 48, ry * 2 + 48
     stamp = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(stamp)
     ox, oy = w // 2, h // 2
 
     d.ellipse((ox - rx, oy - ry, ox + rx, oy + ry), outline=ink_rgba, width=4)
     d.ellipse((ox - rx + 9, oy - ry + 9, ox + rx - 9, oy + ry - 9), outline=ink_rgba, width=2)
-    d.line((ox - rx + 20, oy - 18, ox + rx - 20, oy - 18), fill=ink_rgba, width=2)
-    d.line((ox - rx + 20, oy + 18, ox + rx - 20, oy + 18), fill=ink_rgba, width=2)
+    d.line((ox - rx + 20, oy - 19, ox + rx - 20, oy - 19), fill=ink_rgba, width=2)
+    d.line((ox - rx + 20, oy + 19, ox + rx - 20, oy + 19), fill=ink_rgba, width=2)
 
-    f_sm = FONTS["sans_b"](14)
-    f_md = FONTS["sans_b"](17)
-    for txt, dy, font in [(top_text, -ry // 2, f_sm), (center_text, 0, f_md), (bottom_text, ry // 2, f_sm)]:
-        bbox = d.textbbox((0, 0), txt, font=font)
-        d.text((ox - (bbox[2] - bbox[0]) // 2, oy + dy - (bbox[3] - bbox[1]) // 2), txt, fill=ink_rgba, font=font)
+    inner_w_mid = int((rx - 16) * 1.66)
+    inner_w_band = int((rx - 22) * 1.26)
+    for txt, dy, start_sz, max_w in [
+        (top_text, -ry // 2, 14, inner_w_band),
+        (center_text, 0, 16, inner_w_mid),
+        (bottom_text, ry // 2, 14, inner_w_band),
+    ]:
+        f = fit_font_for_width(d, txt, FONTS["sans_b"], start_sz, max_w, min_size=10, bold=True)
+        tw, th = measure_text_auto(d, txt, f, bold=True)
+        draw_text_auto(stamp, (ox - tw / 2.0, oy + dy - th / 2.0), txt, f, ink_rgba, bold=True)
 
     stamp = _distress_stamp_alpha(stamp, drop_rate=0.26)
     stamp = stamp.rotate(tilt_deg, resample=Image.BICUBIC)
@@ -321,7 +521,7 @@ def draw_rect_stamp(
     tilt_deg: Optional[float] = None,
     font_size: int = 16,
 ) -> Image.Image:
-    """Draw a distressed rectangular endorsement / CERTIFIED TRUE COPY stamp."""
+    """Draw a distressed rectangular endorsement / CERTIFIED TRUE COPY stamp (supports Tamil + English)."""
     if tilt_deg is None:
         tilt_deg = float(RNG.uniform(-5.5, 6.5))
     stamp = Image.new("RGBA", (w + 48, h + 48), (0, 0, 0, 0))
@@ -329,11 +529,12 @@ def draw_rect_stamp(
     ox, oy = 24, 24
     d.rectangle((ox, oy, ox + w, oy + h), outline=ink_rgba, width=3)
     d.rectangle((ox + 5, oy + 5, ox + w - 5, oy + h - 5), outline=ink_rgba, width=1)
-    f = FONTS["mono_b"](font_size)
-    cur_y = oy + 13
+    cur_y = oy + 12
     for line in lines:
-        d.text((ox + 13, cur_y), line, fill=ink_rgba, font=f)
-        cur_y += font_size + 7
+        f = fit_font_for_width(d, line, FONTS["mono_b"], font_size, w - 26, min_size=10, bold=True)
+        draw_text_auto(stamp, (ox + 13, cur_y), line, f, ink_rgba, bold=True)
+        _, lh = measure_text_auto(d, line, f, bold=True)
+        cur_y += max(f.size + 6, lh + 4)
 
     stamp = _distress_stamp_alpha(stamp, drop_rate=0.22)
     stamp = stamp.rotate(tilt_deg, resample=Image.BICUBIC)
@@ -345,6 +546,47 @@ def draw_rect_stamp(
 # ---------------------------------------------------------------------------
 # Module 2: Jagged, Imperfect Human Handwriting Engine & Typewriter Text
 # ---------------------------------------------------------------------------
+def _render_cluster_rgba(
+    ft_face,
+    cluster_items: List[Tuple],
+    color_rgba: Tuple[int, int, int, int],
+) -> Tuple[Image.Image, float, int, int]:
+    """Render one HarfBuzz akshara/cluster (1 or more shaped glyphs) onto a tight RGBA patch."""
+    asc = ft_face.size.ascender >> 6
+    desc = -(ft_face.size.descender >> 6)
+    adv = sum(pos.x_advance for _, pos in cluster_items) / 64.0
+    patch_w = max(12, int(math.ceil(abs(adv))) + 28)
+    patch_h = max(16, asc + desc + 28)
+    pad_x, pad_y = 12, 12
+
+    arr_out = np.zeros((patch_h, patch_w, 4), dtype=np.uint8)
+    pen_x = float(pad_x)
+    pen_y = float(pad_y + asc)
+    for info, pos in cluster_items:
+        ft_face.load_glyph(info.codepoint, freetype.FT_LOAD_RENDER)
+        slot = ft_face.glyph
+        bmp = slot.bitmap
+        bw, bh = bmp.width, bmp.rows
+        if bw > 0 and bh > 0:
+            buf_arr = np.array(bmp.buffer, dtype=np.uint8).reshape((bh, bw))
+            gx = int(round(pen_x + pos.x_offset / 64.0 + slot.bitmap_left))
+            gy = int(round(pen_y - pos.y_offset / 64.0 - slot.bitmap_top))
+            x1, y1 = max(0, gx), max(0, gy)
+            x2, y2 = min(patch_w, gx + bw), min(patch_h, gy + bh)
+            if x2 > x1 and y2 > y1:
+                src = buf_arr[y1 - gy:y2 - gy, x1 - gx:x2 - gx].astype(np.float32) / 255.0
+                dst = arr_out[y1:y2, x1:x2]
+                alpha = src * (color_rgba[3] / 255.0)
+                inv_a = 1.0 - alpha
+                for c in range(3):
+                    dst[:, :, c] = np.clip(color_rgba[c] * alpha + dst[:, :, c] * inv_a, 0, 255).astype(np.uint8)
+                dst[:, :, 3] = np.clip(dst[:, :, 3] + alpha * 255.0, 0, 255).astype(np.uint8)
+        pen_x += pos.x_advance / 64.0
+        pen_y -= pos.y_advance / 64.0
+
+    return Image.fromarray(arr_out, mode="RGBA"), adv, pad_x, pad_y
+
+
 def draw_realistic_handwriting(
     base: Image.Image,
     x: int,
@@ -360,8 +602,8 @@ def draw_realistic_handwriting(
     line_slant_deg: float = 0.0,
 ) -> Tuple[Image.Image, int]:
     """
-    Render human-like jagged ballpoint handwriting character-by-character with
-    baseline tremor (+-1.2 to 2.2px), per-char rotation (+-2 to 4 deg),
+    Render human-like jagged ballpoint handwriting (both English & HarfBuzz-shaped Tamil aksharas)
+    with baseline tremor (+-1.2 to 2.1px), per-cluster rotation (+-2 to 4 deg),
     variable alpha (185-245), double-pass stroke weight, optional double underlines,
     and optional crossed-out typo with correction written neatly above.
     """
@@ -374,13 +616,14 @@ def draw_realistic_handwriting(
 
     # Word wrap (conservative width factor so jitter/spacing never overflows borders)
     tmp_d = ImageDraw.Draw(Image.new("RGB", (10, 10)))
-    wrap_limit = int(max_width * 0.86)
+    wrap_limit = int(max_width * 0.88)
     words = text.split(" ")
     lines: List[str] = []
     cur = ""
     for w in words:
         cand = f"{cur} {w}".strip()
-        if tmp_d.textbbox((0, 0), cand, font=font)[2] <= wrap_limit:
+        cand_w, _ = measure_text_auto(tmp_d, cand, font, bold=False)
+        if cand_w <= wrap_limit:
             cur = cand
         else:
             if cur:
@@ -413,59 +656,110 @@ def draw_realistic_handwriting(
         span_start_x: Dict[int, float] = {}
         span_end_x: Dict[int, float] = {}
 
-        for c_idx, ch in enumerate(line):
-            for kind, s_i, e_i, _ in phrase_boxes:
-                if c_idx == s_i:
-                    span_start_x[s_i] = cur_x
+        if has_tamil(line):
+            ft_face, infos, positions = TAMIL_ENGINE.shape(line, font_size, bold=False)
+            # Group shaped glyphs by HarfBuzz cluster so Tamil ligatures & vowel signs stay unified
+            clusters: List[Tuple[int, List[Tuple]]] = []
+            for info, pos in zip(infos, positions):
+                if clusters and clusters[-1][0] == info.cluster:
+                    clusters[-1][1].append((info, pos))
+                else:
+                    clusters.append((info.cluster, [(info, pos)]))
 
-            if ch == " ":
-                cur_x += max(7.0, font_size * 0.34 + local_rng.uniform(-1.0, 1.5))
+            for idx_cl, (cl_start, cl_items) in enumerate(clusters):
+                cl_end = clusters[idx_cl + 1][0] if idx_cl + 1 < len(clusters) else len(line)
+                for kind, s_i, e_i, _ in phrase_boxes:
+                    if cl_start <= s_i < cl_end and s_i not in span_start_x:
+                        span_start_x[s_i] = cur_x
+
+                substr = line[cl_start:cl_end]
+                if substr.strip() == "":
+                    adv_sp = sum(p.x_advance for _, p in cl_items) / 64.0
+                    cur_x += max(6.5, adv_sp + float(local_rng.uniform(-0.8, 1.4)))
+                    for kind, s_i, e_i, _ in phrase_boxes:
+                        if cl_start < e_i <= cl_end:
+                            span_end_x[s_i] = cur_x
+                    continue
+
+                alpha = int(local_rng.integers(190, 246))
+                col = (ink_rgb[0], ink_rgb[1], ink_rgb[2], alpha)
+                patch, adv, pad_x, pad_y = _render_cluster_rgba(ft_face, cl_items, col)
+
+                # Slight double-pass ballpoint ink weight
+                if local_rng.random() > 0.45:
+                    p2, _, _, _ = _render_cluster_rgba(
+                        ft_face, cl_items, (ink_rgb[0], ink_rgb[1], ink_rgb[2], int(alpha * 0.32))
+                    )
+                    patch.alpha_composite(p2, (1, 0))
+
+                rot = float(local_rng.uniform(-2.8, 2.8))
+                patch = patch.rotate(rot, resample=Image.BICUBIC, expand=True)
+
+                tremor_y = float(local_rng.uniform(-1.8, 1.8))
+                slant_y = (cur_x - x) * slope
+                px = int(cur_x - pad_x + local_rng.uniform(-0.5, 0.5))
+                py = int(cur_y + slant_y + tremor_y - pad_y)
+                if 0 <= px < out.width and 0 <= py < out.height:
+                    overlay.alpha_composite(patch, (px, py))
+
+                cur_x += adv + float(local_rng.uniform(-0.2, 0.9))
+                for kind, s_i, e_i, _ in phrase_boxes:
+                    if cl_start < e_i <= cl_end:
+                        span_end_x[s_i] = cur_x
+        else:
+            for c_idx, ch in enumerate(line):
+                for kind, s_i, e_i, _ in phrase_boxes:
+                    if c_idx == s_i:
+                        span_start_x[s_i] = cur_x
+
+                if ch == " ":
+                    cur_x += max(7.0, font_size * 0.34 + local_rng.uniform(-1.0, 1.5))
+                    for kind, s_i, e_i, extra in phrase_boxes:
+                        if c_idx == e_i - 1:
+                            span_end_x[s_i] = cur_x
+                    continue
+
+                bbox = tmp_d.textbbox((0, 0), ch, font=font)
+                cw = max(4, bbox[2] - bbox[0])
+                ch_h = max(8, bbox[3] - bbox[1])
+                pad = 10
+                patch = Image.new("RGBA", (cw + pad * 2, ch_h + pad * 2), (0, 0, 0, 0))
+                pd = ImageDraw.Draw(patch)
+
+                alpha = int(local_rng.integers(185, 246))
+                col = (ink_rgb[0], ink_rgb[1], ink_rgb[2], alpha)
+                pd.text((pad - bbox[0], pad - bbox[1]), ch, fill=col, font=font)
+
+                # Slight double-pass ballpoint ink variation
+                if local_rng.random() > 0.45:
+                    pd.text((pad - bbox[0] + 1, pad - bbox[1]), ch, fill=(ink_rgb[0], ink_rgb[1], ink_rgb[2], int(alpha * 0.35)), font=font)
+
+                rot = float(local_rng.uniform(-4.0, 4.0))
+                patch = patch.rotate(rot, resample=Image.BICUBIC, expand=True)
+
+                tremor_y = float(local_rng.uniform(-2.1, 2.1))
+                slant_y = (cur_x - x) * slope
+                px = int(cur_x - pad + local_rng.uniform(-0.6, 0.6))
+                py = int(cur_y + slant_y + tremor_y - pad + bbox[1])
+
+                if 0 <= px < out.width and 0 <= py < out.height:
+                    overlay.alpha_composite(patch, (px, py))
+
+                cur_x += cw + local_rng.uniform(-0.4, 1.4)
                 for kind, s_i, e_i, extra in phrase_boxes:
                     if c_idx == e_i - 1:
                         span_end_x[s_i] = cur_x
-                continue
-
-            bbox = tmp_d.textbbox((0, 0), ch, font=font)
-            cw = max(4, bbox[2] - bbox[0])
-            ch_h = max(8, bbox[3] - bbox[1])
-            pad = 10
-            patch = Image.new("RGBA", (cw + pad * 2, ch_h + pad * 2), (0, 0, 0, 0))
-            pd = ImageDraw.Draw(patch)
-
-            alpha = int(local_rng.integers(185, 246))
-            col = (ink_rgb[0], ink_rgb[1], ink_rgb[2], alpha)
-            pd.text((pad - bbox[0], pad - bbox[1]), ch, fill=col, font=font)
-
-            # Slight double-pass ballpoint ink variation
-            if local_rng.random() > 0.45:
-                pd.text((pad - bbox[0] + 1, pad - bbox[1]), ch, fill=(ink_rgb[0], ink_rgb[1], ink_rgb[2], int(alpha * 0.35)), font=font)
-
-            rot = float(local_rng.uniform(-4.0, 4.0))
-            patch = patch.rotate(rot, resample=Image.BICUBIC, expand=True)
-
-            tremor_y = float(local_rng.uniform(-2.1, 2.1))
-            slant_y = (cur_x - x) * slope
-            px = int(cur_x - pad + local_rng.uniform(-0.6, 0.6))
-            py = int(cur_y + slant_y + tremor_y - pad + bbox[1])
-
-            if 0 <= px < out.width and 0 <= py < out.height:
-                overlay.alpha_composite(patch, (px, py))
-
-            cur_x += cw + local_rng.uniform(-0.4, 1.4)
-            for kind, s_i, e_i, extra in phrase_boxes:
-                if c_idx == e_i - 1:
-                    span_end_x[s_i] = cur_x
 
         for kind, s_i, e_i, extra in phrase_boxes:
             if s_i in span_start_x and s_i in span_end_x:
                 sx1, sx2 = int(span_start_x[s_i]), int(span_end_x[s_i])
                 sy_mid = int(cur_y + (sx1 - x) * slope)
                 if kind == "underline":
-                    underline_spans.append((sx1, sx2, sy_mid + font_size + 4))
+                    underline_spans.append((sx1, sx2, sy_mid + font_size + 7))
                 elif kind == "strike":
                     strike_spans.append((sx1, sx2, sy_mid, extra))
 
-        cur_y += font_size + line_spacing
+        cur_y += font_size + line_spacing + (4 if has_tamil(line) else 0)
 
     # Hand-drawn slightly wavy double underlines
     for ux1, ux2, uy in underline_spans:
@@ -483,7 +777,7 @@ def draw_realistic_handwriting(
         mid_y = sy_top + int(font_size * 0.56)
         od.line([(sx1 - 3, mid_y + 3), (sx2 + 3, mid_y - 3)], fill=(176, 26, 36, 225), width=3)
         od.line([(sx1 - 2, mid_y - 2), (sx2 + 2, mid_y + 2)], fill=(176, 26, 36, 195), width=2)
-        od.text((sx1 + 2, sy_top - font_size + 3), corr_word, fill=(176, 26, 36, 235), font=corr_font)
+        draw_text_auto(overlay, (sx1 + 2, sy_top - font_size + 3), corr_word, corr_font, (176, 26, 36, 235), bold=True)
 
     out.alpha_composite(overlay)
     return out.convert("RGB"), int(cur_y)
@@ -504,6 +798,12 @@ def draw_typewriter_text(
     Render mechanical office typewriter text with per-character baseline jitter (+-0.6px)
     and slight ink ribbon density variation for 1989 and 1994 deeds.
     """
+    if has_tamil(text):
+        out = base.copy()
+        f = FONTS["serif_b"](font_size) if bold else FONTS["serif"](font_size)
+        end_y = draw_wrapped_text(out, x, y, text, f, max_width, fill=(32, 34, 38), line_spacing=line_spacing)
+        return out, end_y
+
     local_rng = np.random.default_rng(seed=3100 + seed_offset)
     font = FONTS["type_b"](font_size) if bold else FONTS["type"](font_size)
     out = base.convert("RGBA")
@@ -580,32 +880,30 @@ def draw_thumbprint_smudge(base: Image.Image, cx: int, cy: int, seed: int = 1) -
 
 
 # ---------------------------------------------------------------------------
-# Module 1: Authentic India Non-Judicial Stamp Paper Header Block
+# Module 1: Authentic Bilingual India Non-Judicial Stamp Paper Header Block
 # ---------------------------------------------------------------------------
 def draw_non_judicial_stamp_header(base: Image.Image, cfg: Dict) -> Image.Image:
     """
-    Draw a detailed India Non-Judicial Stamp Paper top header (~620px tall) with:
+    Draw a detailed bilingual (Tamil + English) India Non-Judicial Stamp Paper top header (~525px tall) with:
     - Engraved guilloche sinusoidal border (greenish-teal for 1989/1994, reddish-ochre for 2018)
     - Central Ashoka Lion Capital emblem seal + Dharma Chakra
-    - INDIA NON JUDICIAL / TAMIL NADU / Denomination banner + Serial No.
-    - Diagonal Stamp Vendor Endorsement in upper margin
+    - இந்திய நீதிசாரா முத்திரைத் தாள் / INDIA NON JUDICIAL | தமிழ்நாடு அரசு / GOVERNMENT OF TAMIL NADU
+    - Denomination banner + Serial No. + Diagonal Stamp Vendor Endorsement
     """
     out = base.convert("RGBA")
     d = ImageDraw.Draw(out)
 
     is_modern = cfg["year"] >= 2010
     if is_modern:
-        # Reddish-ochre / maroon Rs. 500 stamp palette
         primary = (138, 42, 34, 235)
         accent = (176, 76, 52, 185)
         bg_tint = (242, 224, 212, 195)
     else:
-        # Classic greenish-teal Rs. 100 stamp palette
         primary = (22, 86, 68, 235)
         accent = (48, 124, 98, 185)
         bg_tint = (222, 234, 221, 195)
 
-    x0, y0, x1, y1 = 80, 62, PAGE_W - 80, 565
+    x0, y0, x1, y1 = 80, 62, PAGE_W - 80, 585
     d.rectangle((x0, y0, x1, y1), fill=bg_tint, outline=primary, width=4)
     d.rectangle((x0 + 18, y0 + 18, x1 - 18, y1 - 18), outline=primary, width=2)
 
@@ -637,69 +935,71 @@ def draw_non_judicial_stamp_header(base: Image.Image, cfg: Dict) -> Image.Image:
 
     # Left & Right Denomination Medallions
     denom = cfg["stamp_value"]
-    for mcx in (x0 + 165, x1 - 165):
-        mcy = y0 + 190
-        d.ellipse((mcx - 74, mcy - 74, mcx + 74, mcy + 74), outline=primary, width=4, fill=(246, 242, 232, 220))
-        d.ellipse((mcx - 62, mcy - 62, mcx + 62, mcy + 62), outline=accent, width=2)
-        t1 = f"Rs.{denom}"
-        b1 = d.textbbox((0, 0), t1, font=FONTS["serif_b"](32))
-        d.text((mcx - (b1[2] - b1[0]) // 2, mcy - 22), t1, fill=primary, font=FONTS["serif_b"](32))
-        t2 = "RUPEES"
-        b2 = d.textbbox((0, 0), t2, font=FONTS["sans_b"](13))
-        d.text((mcx - (b2[2] - b2[0]) // 2, mcy + 20), t2, fill=primary, font=FONTS["sans_b"](13))
+    for mcx in (x0 + 155, x1 - 155):
+        mcy = y0 + 148
+        d.ellipse((mcx - 72, mcy - 72, mcx + 72, mcy + 72), outline=primary, width=4, fill=(246, 242, 232, 220))
+        d.ellipse((mcx - 60, mcy - 60, mcx + 60, mcy + 60), outline=accent, width=2)
+        draw_centered_text_auto(out, mcx, mcy - 34, f"ரூ.{denom}", FONTS["sans_b"](22), primary, bold=True)
+        draw_centered_text_auto(out, mcx, mcy - 6, f"Rs.{denom}", FONTS["serif_b"](25), primary, bold=True)
+        draw_centered_text_auto(out, mcx, mcy + 24, "ரூபாய் / RUPEES", FONTS["sans_b"](11), primary, bold=True)
 
     # Central Ashoka Lion Capital Seal Emblem
-    ecx, ecy = PAGE_W // 2, y0 + 148
-    d.ellipse((ecx - 72, ecy - 78, ecx + 72, ecy + 78), outline=primary, width=3, fill=(248, 244, 234, 225))
-    # Stylized three-crowned Lion Capital silhouette + abacus + wheel
-    d.polygon([(ecx - 30, ecy + 14), (ecx - 22, ecy - 44), (ecx - 8, ecy - 54), (ecx + 8, ecy - 54),
-               (ecx + 22, ecy - 44), (ecx + 30, ecy + 14)], fill=primary)
-    d.ellipse((ecx - 13, ecy - 56, ecx + 13, ecy - 30), fill=primary)
-    d.ellipse((ecx - 28, ecy - 42, ecx - 8, ecy - 18), fill=primary)
-    d.ellipse((ecx + 8, ecy - 42, ecx + 28, ecy - 18), fill=primary)
-    # Abacus & Dharma Chakra wheel
-    d.rectangle((ecx - 36, ecy + 14, ecx + 36, ecy + 34), outline=primary, width=2, fill=(248, 244, 234, 255))
-    d.ellipse((ecx - 9, ecy + 15, ecx + 9, ecy + 33), outline=primary, width=2)
+    ecx, ecy = PAGE_W // 2, y0 + 126
+    d.ellipse((ecx - 68, ecy - 74, ecx + 68, ecy + 74), outline=primary, width=3, fill=(248, 244, 234, 225))
+    d.polygon([(ecx - 28, ecy + 12), (ecx - 20, ecy - 42), (ecx - 8, ecy - 52), (ecx + 8, ecy - 52),
+               (ecx + 20, ecy - 42), (ecx + 28, ecy + 12)], fill=primary)
+    d.ellipse((ecx - 12, ecy - 54, ecx + 12, ecy - 28), fill=primary)
+    d.ellipse((ecx - 26, ecy - 40, ecx - 8, ecy - 18), fill=primary)
+    d.ellipse((ecx + 8, ecy - 40, ecx + 26, ecy - 18), fill=primary)
+    d.rectangle((ecx - 34, ecy + 12, ecx + 34, ecy + 31), outline=primary, width=2, fill=(248, 244, 234, 255))
+    d.ellipse((ecx - 8, ecy + 13, ecx + 8, ecy + 30), outline=primary, width=2)
     for sp in range(0, 360, 45):
         sr = math.radians(sp)
-        d.line((ecx, ecy + 24, ecx + 8 * math.cos(sr), ecy + 24 + 8 * math.sin(sr)), fill=primary, width=1)
-    # Pedestal + Satyameva Jayate
-    d.rectangle((ecx - 42, ecy + 34, ecx + 42, ecy + 46), fill=primary)
-    sj = "SATYAMEVA JAYATE"
-    bsj = d.textbbox((0, 0), sj, font=FONTS["sans_b"](11))
-    d.text((ecx - (bsj[2] - bsj[0]) // 2, ecy + 52), sj, fill=primary, font=FONTS["sans_b"](11))
+        d.line((ecx, ecy + 22, ecx + 8 * math.cos(sr), ecy + 22 + 8 * math.sin(sr)), fill=primary, width=1)
+    d.rectangle((ecx - 40, ecy + 31, ecx + 40, ecy + 42), fill=primary)
+    draw_centered_text_auto(out, ecx, ecy + 46, "SATYAMEVA JAYATE", FONTS["sans_b"](9), primary, bold=True)
+    draw_centered_text_auto(out, ecx, ecy + 76, "சத்யமேவ ஜயதே", FONTS["sans_b"](11), primary, bold=True)
 
-    # Main Engraved Titles
-    hdr1 = "INDIA NON JUDICIAL"
-    bh1 = d.textbbox((0, 0), hdr1, font=FONTS["serif_b"](40))
-    d.text((ecx - (bh1[2] - bh1[0]) // 2, y0 + 242), hdr1, fill=primary, font=FONTS["serif_b"](40))
+    # Main Bilingual Engraved Titles
+    hdr_ta = "இந்திய நீதிசாரா முத்திரைத் தாள்"
+    draw_centered_text_auto(out, ecx, y0 + 220, hdr_ta, FONTS["sans_b"](27), primary, bold=True)
+    hdr_en = "INDIA NON JUDICIAL"
+    draw_centered_text_auto(out, ecx, y0 + 255, hdr_en, FONTS["serif_b"](34), primary, bold=True)
 
-    hdr2 = "GOVERNMENT OF TAMIL NADU"
-    bh2 = d.textbbox((0, 0), hdr2, font=FONTS["serif_b"](25))
-    d.text((ecx - (bh2[2] - bh2[0]) // 2, y0 + 294), hdr2, fill=primary, font=FONTS["serif_b"](25))
+    hdr2 = "தமிழ்நாடு அரசு / GOVERNMENT OF TAMIL NADU"
+    f_hdr2 = fit_font_for_width(d, hdr2, FONTS["sans_b"], 22, 1080, min_size=16, bold=True)
+    draw_centered_text_auto(out, ecx, y0 + 298, hdr2, f_hdr2, primary, bold=True)
 
-    hdr3 = cfg["stamp_words"]
-    bh3 = d.textbbox((0, 0), hdr3, font=FONTS["serif_b"](24))
-    d.rectangle((ecx - 270, y0 + 334, ecx + 270, y0 + 378), outline=primary, width=2, fill=(248, 245, 236, 235))
-    d.text((ecx - (bh3[2] - bh3[0]) // 2, y0 + 342), hdr3, fill=primary, font=FONTS["serif_b"](24))
+    hdr3 = f"{cfg['stamp_words_ta']} / {cfg['stamp_words']}"
+    d.rectangle((ecx - 375, y0 + 334, ecx + 375, y0 + 380), outline=primary, width=2, fill=(248, 245, 236, 235))
+    f_hdr3 = fit_font_for_width(d, hdr3, FONTS["sans_b"], 21, 720, min_size=14, bold=True)
+    draw_centered_text_auto(out, ecx, y0 + 342, hdr3, f_hdr3, primary, bold=True)
 
-    # Serial Number & Treasury Stamp Line
-    d.text((x0 + 115, y1 - 78), f"SERIAL NO.: {cfg['stamp_serial']}", fill=(155, 26, 26, 240), font=FONTS["mono_b"](23))
-    d.text((x0 + 630, y1 - 76), f"TREASURY: {cfg['treasury']} ({cfg['stamp_date']})", fill=(35, 42, 48, 230), font=FONTS["mono"](18))
+    # Bilingual Serial Number & Treasury Line on left (clear of corner rosette); Vendor Endorsement on right
+    draw_text_auto(
+        out, (x0 + 114, y1 - 102),
+        f"வரிசை எண் / SERIAL NO.: {cfg['stamp_serial']}",
+        FONTS["sans_b"](19), (155, 26, 26, 240), bold=True,
+    )
+    draw_text_auto(
+        out, (x0 + 114, y1 - 64),
+        f"கருவூலம் / TREASURY: {cfg['treasury']} ({cfg['stamp_date']})",
+        FONTS["sans"](16), (35, 42, 48, 230), bold=False,
+    )
 
     out = out.convert("RGB")
 
-    # Diagonal Stamp Vendor Endorsement in right-margin of Stamp Paper
+    # Diagonal Stamp Vendor Endorsement in right-lower margin of Stamp Paper (clear of corner rosette)
     out = draw_rect_stamp(
-        out, 835, 392, 470, 122,
+        out, 775, 444, 470, 114,
         [
-            f"STAMP VENDOR ENDORSEMENT ({cfg['stamp_date']})",
+            f"முத்திரை விற்பனையாளர் / STAMP VENDOR ({cfg['stamp_date']})",
             f"Vendor: {cfg['stamp_vendor']} | Lic: {cfg['vendor_lic']}",
-            f"Sl.No: {cfg['vendor_sl']} | Value: Rs. {denom}/-",
+            f"Sl.No: {cfg['vendor_sl']} | Value: ரூ. / Rs. {denom}/-",
             f"Sold to: {cfg['vendee_name']}",
         ],
         ink_rgba=(42, 36, 132, 195),
-        tilt_deg=-4.5,
+        tilt_deg=-3.8,
         font_size=13,
     )
     return out
@@ -709,7 +1009,7 @@ def draw_non_judicial_stamp_header(base: Image.Image, cfg: Dict) -> Image.Image:
 # Table & PDF Helpers
 # ---------------------------------------------------------------------------
 def draw_table(
-    draw: ImageDraw.ImageDraw,
+    img: Image.Image,
     x: int,
     y: int,
     col_widths: List[int],
@@ -723,56 +1023,62 @@ def draw_table(
     pad_x: int = 10,
     pad_y: int = 10,
 ) -> int:
-    """Render a wrapped grid table onto aged paper and return bottom Y."""
-    def wrap_cell(txt: str, width: int, font: ImageFont.FreeTypeFont) -> List[str]:
-        out = []
+    """Render a wrapped grid table (with HarfBuzz Tamil support) onto aged paper and return bottom Y."""
+    draw = ImageDraw.Draw(img)
+
+    def wrap_cell(txt: str, width: int, font: ImageFont.FreeTypeFont, is_hdr: bool) -> List[str]:
+        out_lines: List[str] = []
+        avail = max(24, width - 2 * pad_x)
         for para in str(txt).split("\n"):
             words = para.split(" ")
             cur = ""
             for w in words:
                 cand = f"{cur} {w}".strip()
-                if draw.textbbox((0, 0), cand, font=font)[2] <= width - 2 * pad_x:
+                cw, _ = measure_text_auto(draw, cand, font, bold=is_hdr if is_hdr else None)
+                if cw <= avail:
                     cur = cand
                 else:
                     if cur:
-                        out.append(cur)
+                        out_lines.append(cur)
                     cur = w
-            out.append(cur)
-        return out or [""]
+            out_lines.append(cur)
+        return out_lines or [""]
 
     cur_y = y
     if headers:
-        wrapped_hdrs = [wrap_cell(h, w, font_hdr) for h, w in zip(headers, col_widths)]
+        wrapped_hdrs = [wrap_cell(h, w, font_hdr, True) for h, w in zip(headers, col_widths)]
         max_lines = max(len(c) for c in wrapped_hdrs)
-        row_h = max_lines * 24 + 2 * pad_y
+        hdr_line_h = max(24, int(font_hdr.size) + 7)
+        row_h = max_lines * hdr_line_h + 2 * pad_y
         cur_x = x
         for w, lines in zip(col_widths, wrapped_hdrs):
             draw.rectangle((cur_x, cur_y, cur_x + w, cur_y + row_h), fill=hdr_fill, outline=border_color, width=2)
             ty = cur_y + pad_y
             for ln in lines:
-                draw.text((cur_x + pad_x, ty), ln, fill=text_color, font=font_hdr)
-                ty += 24
+                draw_text_auto(img, (cur_x + pad_x, ty), ln, font_hdr, text_color, bold=True)
+                ty += hdr_line_h
             cur_x += w
         cur_y += row_h
 
+    cell_line_h = max(23, int(font_cell.size) + 7)
     for row in rows:
-        wrapped_cells = [wrap_cell(c, w, font_cell) for c, w in zip(row, col_widths)]
+        wrapped_cells = [wrap_cell(c, w, font_cell, False) for c, w in zip(row, col_widths)]
         max_lines = max(len(c) for c in wrapped_cells)
-        row_h = max_lines * 23 + 2 * pad_y
+        row_h = max_lines * cell_line_h + 2 * pad_y
         cur_x = x
         for w, lines in zip(col_widths, wrapped_cells):
             draw.rectangle((cur_x, cur_y, cur_x + w, cur_y + row_h), outline=border_color, width=2)
             ty = cur_y + pad_y
             for ln in lines:
-                draw.text((cur_x + pad_x, ty), ln, fill=text_color, font=font_cell)
-                ty += 23
+                draw_text_auto(img, (cur_x + pad_x, ty), ln, font_cell, text_color)
+                ty += cell_line_h
             cur_x += w
         cur_y += row_h
     return cur_y
 
 
 def draw_wrapped_text(
-    draw: ImageDraw.ImageDraw,
+    img: Image.Image,
     x: int,
     y: int,
     text: str,
@@ -781,22 +1087,26 @@ def draw_wrapped_text(
     fill: Tuple[int, int, int] = (24, 24, 28),
     line_spacing: int = 8,
 ) -> int:
-    words = text.split(" ")
-    lines, cur = [], ""
-    for w in words:
-        cand = f"{cur} {w}".strip()
-        if draw.textbbox((0, 0), cand, font=font)[2] <= max_width:
-            cur = cand
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
+    draw = ImageDraw.Draw(img)
+    lines: List[str] = []
+    for para in str(text).split("\n"):
+        words = para.split(" ")
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip()
+            cw, _ = measure_text_auto(draw, cand, font)
+            if cw <= max_width:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
     for line in lines:
-        draw.text((x, y), line, fill=fill, font=font)
-        bbox = draw.textbbox((0, 0), line, font=font)
-        y += (bbox[3] - bbox[1]) + line_spacing
+        draw_text_auto(img, (x, y), line, font, fill)
+        _, lh = measure_text_auto(draw, line, font)
+        y += max(int(font.size), lh) + line_spacing
     return y
 
 
@@ -825,7 +1135,7 @@ def images_to_pdf(images: List[Image.Image], out_pdf: Path) -> bool:
 # Document Template Renderers (Upgraded Realism)
 # ---------------------------------------------------------------------------
 def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path] = None) -> None:
-    """Generate a realistic 2-page scanned Tamil Nadu Sale Deed PDF."""
+    """Generate a realistic 2-page bilingual (Tamil + English) scanned Tamil Nadu Sale Deed PDF."""
     is_legacy = cfg["year"] < 2000
     paper_rgb = (233, 224, 202) if is_legacy else (242, 237, 224)
     ink = (26, 26, 30)
@@ -836,21 +1146,27 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
     d1 = ImageDraw.Draw(p1)
 
     # Traditional Tamil Nadu green/red document margin line
-    d1.line((150, 585, 150, PAGE_H - 95), fill=(138, 62, 58), width=2)
+    d1.line((150, 600, 150, PAGE_H - 95), fill=(138, 62, 58), width=2)
 
-    y = 605
-    title_font = FONTS["type_b"](28) if is_legacy else FONTS["serif_b"](32)
-    d1.text((465, y), "DEED OF ABSOLUTE SALE", fill=ink, font=title_font)
-    d1.line((460, y + 36, 915, y + 36), fill=ink, width=2)
-    y += 58
+    y = 612
+    title_bi = "கிரயப் பத்திரம் / DEED OF ABSOLUTE SALE"
+    title_font = FONTS["sans_b"](27)
+    draw_centered_text_auto(p1, 735, y, title_bi, title_font, ink, bold=True)
+    tw_t, _ = measure_text_auto(d1, title_bi, title_font, bold=True)
+    d1.line((735 - tw_t // 2 - 10, y + 38, 735 + tw_t // 2 + 10, y + 38), fill=ink, width=2)
+    y += 56
 
-    meta_line = f"Document No. {cfg['doc_no']}  |  {cfg['sro']}  |  Dated: {cfg['reg_date']}"
-    if is_legacy:
-        p1, y = draw_typewriter_text(p1, 175, y, meta_line, font_size=19, max_width=1140, bold=True, seed_offset=1)
-    else:
-        d1.text((175, y), meta_line, fill=(32, 36, 56), font=FONTS["mono_b"](20))
-        y += 34
-    y += 18
+    meta_line = f"ஆவண எண் (Doc No.): {cfg['doc_no']}  |  சார்பதிவாளர் அலுவலகம்: {cfg['sro']}  |  நாள் (Dated): {cfg['reg_date']}"
+    f_meta = fit_font_for_width(d1, meta_line, FONTS["sans_b"], 18, 1140, min_size=14, bold=True)
+    draw_text_auto(p1, (175, y), meta_line, f_meta, (32, 36, 56), bold=True)
+    y += 42
+
+    ta_preamble = (
+        f"விற்பனை ஆவணம்: {cfg['village_ta']} ({cfg['village']}) கிராமம், {cfg['taluk_ta']} ({cfg['taluk']}) வட்டம், "
+        f"{cfg['district_ta']} ({cfg['district']}) மாவட்டம் — சர்வே எண் (Survey No.): {cfg['survey_short']} | "
+        f"விஸ்தீரணம் (Extent): {cfg['extent_acres']:.2f} ஏக்கர் ({int(round(cfg['extent_acres'] * 100))} சென்ட் / {cfg['extent_hectares']:.3f} ஹெக்டேர்)."
+    )
+    y = draw_wrapped_text(p1, 175, y, ta_preamble, FONTS["sans_b"](18), 1135, (36, 40, 48), 8) + 14
 
     paragraphs = [
         (
@@ -886,27 +1202,26 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
 
     for idx, (is_bold, para) in enumerate(paragraphs):
         if is_legacy:
-            p1, y = draw_typewriter_text(p1, 175, y, para, font_size=19, max_width=1135, line_spacing=11, bold=is_bold, seed_offset=10 + idx * 7)
-            y += 18
+            p1, y = draw_typewriter_text(p1, 175, y, para, font_size=18, max_width=1135, line_spacing=10, bold=is_bold, seed_offset=10 + idx * 7)
+            y += 14
         else:
-            d1 = ImageDraw.Draw(p1)
-            f = FONTS["serif_b"](22) if is_bold else FONTS["serif"](22)
-            y = draw_wrapped_text(d1, 175, y, para, f, 1135, ink, 10) + 20
+            f = FONTS["serif_b"](21) if is_bold else FONTS["serif"](21)
+            y = draw_wrapped_text(p1, 175, y, para, f, 1135, ink, 9) + 16
 
-    # Vendor handwritten signature + SRO presentation stamp
+    # Vendor handwritten signature + bilingual SRO presentation stamp
     p1, _ = draw_realistic_handwriting(
-        p1, 830, PAGE_H - 220, f"Vendor: {cfg['vendor_name']}",
-        font_size=24, ink_rgb=(20, 42, 130), max_width=450, seed_offset=200 + cfg["year"]
+        p1, 825, PAGE_H - 220, f"Vendor / விற்பனையாளர்: {cfg['vendor_name']}",
+        font_size=21, ink_rgb=(20, 42, 130), max_width=470, seed_offset=200 + cfg["year"]
     )
     p1 = draw_oval_sro_seal(
-        p1, 275, PAGE_H - 210, 108, 66,
-        top_text=cfg["sro"].upper(),
-        center_text=f"PRESENTED {cfg['reg_date']}",
-        bottom_text=f"DOC {cfg['doc_no']}",
+        p1, 305, PAGE_H - 210, 142, 72,
+        top_text=f"{cfg['sro_ta']} / {cfg['sro'].upper()}",
+        center_text=f"தாக்கல் / PRESENTED {cfg['reg_date']}",
+        bottom_text=f"ஆவண எண் / DOC {cfg['doc_no']}",
         ink_rgba=(128, 28, 42, 185),
     )
     d1 = ImageDraw.Draw(p1)
-    d1.text((1130, PAGE_H - 115), "Page 1 of 2", fill=(70, 68, 64), font=FONTS["mono"](17))
+    d1.text((1110, PAGE_H - 115), "Page 1 of 2", fill=(70, 68, 64), font=FONTS["mono"](17))
 
     p1 = apply_scan_effects(
         p1,
@@ -927,63 +1242,70 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
     d2 = ImageDraw.Draw(p2)
     d2.line((150, 90, 150, PAGE_H - 95), fill=(138, 62, 58), width=2)
 
-    y = 108
-    d2.text((465, y), "SCHEDULE OF PROPERTY", fill=ink, font=title_font)
-    d2.line((460, y + 36, 915, y + 36), fill=ink, width=2)
-    y += 62
+    y = 104
+    sched_title = "சொத்து விவரம் / SCHEDULE OF PROPERTY"
+    sched_font = FONTS["sans_b"](28)
+    draw_centered_text_auto(p2, 735, y, sched_title, sched_font, ink, bold=True)
+    tw_s, _ = measure_text_auto(d2, sched_title, sched_font, bold=True)
+    d2.line((735 - tw_s // 2 - 10, y + 38, 735 + tw_s // 2 + 10, y + 38), fill=ink, width=2)
+    y += 58
 
+    cents = int(round(cfg["extent_acres"] * 100))
     sched_rows = [
-        ["Registration District / Sub-District", f"{cfg['reg_district']} / {cfg['sro']}"],
-        ["Revenue District / Taluk / Village", f"{cfg['district']} / {cfg['taluk']} / {cfg['village']}"],
-        ["Survey / Sub-Division Number", cfg["survey_label"]],
-        ["Land Classification", cfg["classification"]],
-        ["Total Extent", f"{cfg['extent_acres']:.2f} Acres ({cfg['extent_hectares']:.3f} Hectares)"],
-        ["Patta Reference (at execution)", cfg["prior_patta"]],
-        ["North Boundary", cfg["boundaries"]["north"]],
-        ["South Boundary", cfg["boundaries"]["south"]],
-        ["East Boundary", cfg["boundaries"]["east"]],
-        ["West Boundary", cfg["boundaries"]["west"]],
+        ["பதிவு மாவட்டம் / சார்பதிவகம்\n(Reg. District / Sub-District)", f"{cfg['reg_district_ta']} ({cfg['reg_district']}) / {cfg['sro_ta']} ({cfg['sro']})"],
+        ["மாவட்டம் / வட்டம் / கிராமம்\n(District / Taluk / Village)", f"{cfg['district_ta']} ({cfg['district']}) / {cfg['taluk_ta']} ({cfg['taluk']}) / {cfg['village_ta']} ({cfg['village']})"],
+        ["சர்வே எண் / உட்பிரிவு\n(Survey / Sub-Division No.)", cfg["survey_label_bi"]],
+        ["நில வகைப்பாடு (Classification)", cfg["classification_bi"]],
+        ["விஸ்தீரணம் (Total Extent)", f"{cfg['extent_acres']:.2f} ஏக்கர் / Acres ({cents} சென்ட் / {cfg['extent_hectares']:.3f} ஹெக்டேர்)"],
+        ["பட்டா எண் (Patta Reference)", cfg["prior_patta_bi"]],
+        ["வடக்கு / North Boundary", cfg["boundaries"]["north"]],
+        ["தெற்கு / South Boundary", cfg["boundaries"]["south"]],
+        ["கிழக்கு / East Boundary", cfg["boundaries"]["east"]],
+        ["மேற்கு / West Boundary", cfg["boundaries"]["west"]],
     ]
-    cell_font = FONTS["type"](18) if is_legacy else FONTS["serif"](20)
-    hdr_font = FONTS["type_b"](18) if is_legacy else FONTS["serif_b"](20)
-    y = draw_table(d2, 175, y, [405, 735], ["Particulars", "Property Schedule Description"], sched_rows, hdr_font, cell_font) + 38
+    cell_font = FONTS["sans"](18)
+    hdr_font = FONTS["sans_b"](18)
+    y = draw_table(
+        p2, 175, y, [415, 725],
+        ["விவரம் / Particulars", "சொத்து விவர விளக்கம் / Property Schedule Description"],
+        sched_rows, hdr_font, cell_font, pad_y=8,
+    ) + 28
 
-    d2.text((175, y), "WITNESSES TO EXECUTION:", fill=ink, font=hdr_font)
-    y += 38
+    draw_text_auto(p2, (175, y), "சாட்சிகள் / WITNESSES TO EXECUTION:", hdr_font, ink, bold=True)
+    y += 34
     p2, y1_end = draw_realistic_handwriting(p2, 195, y, f"1. {cfg['witness_1']}", font_size=21, ink_rgb=(24, 42, 118), max_width=620, seed_offset=301 + cfg["year"])
     p2, y2_end = draw_realistic_handwriting(p2, 195, y1_end + 8, f"2. {cfg['witness_2']}", font_size=21, ink_rgb=(24, 42, 118), max_width=620, seed_offset=302 + cfg["year"])
     p2, _ = draw_realistic_handwriting(p2, 870, y + 6, f"Sd/- {cfg['vendor_name']}", font_size=24, ink_rgb=(20, 38, 125), max_width=420, seed_offset=303 + cfg["year"])
-    d2 = ImageDraw.Draw(p2)
-    d2.text((880, y + 52), "(Executant / Vendor)", fill=ink, font=FONTS["serif"](18))
-    y = max(y2_end, y + 88) + 28
+    draw_text_auto(p2, (880, y + 52), "(விற்பனையாளர் / Executant - Vendor)", FONTS["sans"](17), ink)
+    y = max(y2_end, y + 88) + 24
 
     # Ink-smudged thumbprint box + Fee Receipt + SRO Registration Endorsement
-    d2.rectangle((175, y, 360, y + 170), outline=(65, 62, 58), width=2)
-    p2 = draw_thumbprint_smudge(p2, 268, y + 72, seed=cfg["year"])
     d2 = ImageDraw.Draw(p2)
-    d2.text((196, y + 142), "LTI of Vendor", fill=ink, font=FONTS["sans"](16))
+    d2.rectangle((175, y, 365, y + 175), outline=(65, 62, 58), width=2)
+    p2 = draw_thumbprint_smudge(p2, 270, y + 70, seed=cfg["year"])
+    draw_centered_text_auto(p2, 270, y + 144, "இ.கை.ரேகை / LTI Vendor", FONTS["sans"](13), ink)
 
     p2 = draw_rect_stamp(
-        p2, 415, y + 5, 795, 162,
+        p2, 405, y + 5, 815, 162,
         [
-            f"REGISTERED AS DOC NO. {cfg['doc_no']} (BOOK 1)",
+            f"பதிவு ஆவண எண் / REGISTERED DOC NO. {cfg['doc_no']} (BOOK 1)",
             f"VOL: {cfg['vol_no']} | PAGES: {cfg['pages']} | DATE: {cfg['reg_date']}",
-            f"REG FEE RECEIPT: {cfg['fee_receipt']} | PAID & VERIFIED",
-            f"SUB-REGISTRAR, {cfg['sro'].upper()}",
+            f"கட்டண ரசீது / REG FEE RECEIPT: {cfg['fee_receipt']} | PAID",
+            f"சார்பதிவாளர் / SUB-REGISTRAR, {cfg['sro_ta']} ({cfg['sro'].upper()})",
         ],
         ink_rgba=(28, 48, 138, 195),
         tilt_deg=-2.4,
         font_size=15,
     )
     p2 = draw_oval_sro_seal(
-        p2, 1110, y + 235, 115, 70,
-        top_text=cfg["sro"].upper(),
-        center_text="SUB-REGISTRAR",
-        bottom_text=f"YEAR {cfg['year']}",
+        p2, 1105, y + 238, 144, 74,
+        top_text=f"{cfg['sro_ta']} / {cfg['sro'].upper()}",
+        center_text="சார்பதிவாளர் / SUB-REGISTRAR",
+        bottom_text=f"ஆண்டு / YEAR {cfg['year']}",
         ink_rgba=(135, 28, 36, 190),
     )
     d2 = ImageDraw.Draw(p2)
-    d2.text((1130, PAGE_H - 115), "Page 2 of 2", fill=(70, 68, 64), font=FONTS["mono"](17))
+    d2.text((1110, PAGE_H - 115), "Page 2 of 2", fill=(70, 68, 64), font=FONTS["mono"](17))
 
     p2 = apply_scan_effects(
         p2,
@@ -999,49 +1321,59 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
 
 
 def build_patta_chitta_pdf(out_pdf: Path, cfg: Dict) -> None:
-    """Generate a realistic scanned Tamil Nadu Taluk Patta / Chitta Extract PDF."""
+    """Generate a realistic bilingual (Tamil + English) Tamil Nadu Taluk Patta / Chitta Extract PDF."""
     paper_rgb = (242, 238, 228)
     img = create_aged_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, mottle_strength=5.5, fiber_strength=3.2)
     d = ImageDraw.Draw(img)
     ink = (20, 24, 30)
 
     d.rectangle((68, 68, PAGE_W - 68, PAGE_H - 78), outline=(45, 55, 72), width=3)
-    d.rectangle((68, 68, PAGE_W - 68, 225), fill=(224, 230, 236), outline=(45, 55, 72), width=3)
+    d.rectangle((68, 68, PAGE_W - 68, 238), fill=(224, 230, 236), outline=(45, 55, 72), width=3)
 
-    d.text((370, 90), "GOVERNMENT OF TAMIL NADU — REVENUE DEPARTMENT", fill=(22, 42, 86), font=FONTS["sans_b"](25))
-    d.text((345, 130), "EXTRACT OF PERMANENT LAND REGISTER (PATTA / CHITTA)", fill=ink, font=FONTS["sans_b"](23))
-    d.text((425, 172), f"Form 10(1)  |  Generated Date: {cfg['issue_date']}  |  Ref: {cfg['ref_no']}", fill=(55, 65, 80), font=FONTS["mono"](18))
+    b1 = "தமிழ்நாடு அரசு — வருவாய்த் துறை / GOVERNMENT OF TAMIL NADU — REVENUE DEPARTMENT"
+    f_b1 = fit_font_for_width(d, b1, FONTS["sans_b"], 23, PAGE_W - 180, min_size=16, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 84, b1, f_b1, (22, 42, 86), bold=True)
 
-    y = 258
+    b2 = "பட்டா / சிட்டா விவரங்கள் (PATTA / CHITTA EXTRACT)"
+    f_b2 = fit_font_for_width(d, b2, FONTS["sans_b"], 24, PAGE_W - 180, min_size=17, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 128, b2, f_b2, ink, bold=True)
+
+    b3 = f"படிவம் 10(1) / Form 10(1)  |  நாள் / Date: {cfg['issue_date']}  |  Ref: {cfg['ref_no']}"
+    draw_centered_text_auto(img, PAGE_W // 2, 178, b3, FONTS["sans"](18), (55, 65, 80))
+
+    y = 264
     meta_rows = [
-        ["District", cfg["district"], "Taluk", cfg["taluk"]],
-        ["Revenue Village", cfg["village"], "Patta No.", cfg["patta_no"]],
-        ["Survey Reference Type", cfg["survey_type"], "Mutation Status", cfg["mutation_status"]],
+        ["மாவட்டம் (District)", f"{cfg['district_ta']} ({cfg['district']})", "வட்டம் (Taluk)", f"{cfg['taluk_ta']} ({cfg['taluk']})"],
+        ["கிராமம் (Village)", f"{cfg['village_ta']} ({cfg['village']})", "பட்டா எண் (Patta No.)", cfg["patta_no"]],
+        ["புல எண் & உட்பிரிவு\n(Survey & Sub-div)", cfg["survey_subdiv_display"], "மாற்ற நிலை\n(Mutation Status)", cfg["mutation_status"]],
     ]
-    y = draw_table(d, 95, y, [270, 335, 250, 355], None, meta_rows, FONTS["sans_b"](19), FONTS["sans"](19), hdr_fill=(226, 224, 214)) + 34
+    y = draw_table(img, 95, y, [275, 330, 255, 350], None, meta_rows, FONTS["sans_b"](18), FONTS["sans"](18), hdr_fill=(226, 224, 214), pad_y=9) + 28
 
-    d.text((95, y), "1. REGISTERED PATTADAR / LANDHOLDER DETAILS", fill=(22, 42, 86), font=FONTS["sans_b"](22))
-    y += 34
+    draw_text_auto(img, (95, y), "1. பட்டாதாரர் பெயர் மற்றும் விவரம் / REGISTERED PATTADAR DETAILS", FONTS["sans_b"](21), (22, 42, 86), bold=True)
+    y += 36
     y = draw_table(
-        d, 95, y, [95, 390, 340, 385],
-        ["Sl.", "Pattadar Name", "Father / Spouse Name", "Revenue Remarks"],
-        cfg["pattadars"], FONTS["sans_b"](18), FONTS["sans"](18), hdr_fill=(226, 228, 232)
-    ) + 38
+        img, 95, y, [85, 395, 345, 385],
+        ["வ.எண்\nSl.", "பட்டாதாரர் பெயர்\nRegistered Pattadar", "தந்தை / கணவர் பெயர்\nFather / Spouse Name", "வருவாய் குறிப்பு\nRevenue Remarks"],
+        cfg["pattadars"], FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(226, 228, 232), pad_y=9
+    ) + 30
 
-    d.text((95, y), "2. SURVEY NUMBER & EXTENT SCHEDULE", fill=(22, 42, 86), font=FONTS["sans_b"](22))
-    y += 34
+    draw_text_auto(img, (95, y), "2. புல எண் மற்றும் பரப்பளவு விவரம் / SURVEY NUMBER & EXTENT SCHEDULE", FONTS["sans_b"](21), (22, 42, 86), bold=True)
+    y += 36
     y = draw_table(
-        d, 95, y, [210, 220, 220, 180, 180, 200],
-        ["Survey No.", "Sub-Div / Old Ref", "Classification", "Hectares (Ha)", "Acres", "Kist / Tax (Rs.)"],
-        cfg["land_rows"], FONTS["sans_b"](17), FONTS["mono"](18), hdr_fill=(226, 228, 232)
-    ) + 38
+        img, 95, y, [185, 225, 225, 195, 195, 185],
+        ["புல எண்\nSurvey No.", "உட்பிரிவு / பழைய எண்\nSub-Div / Old Ref", "நில வகைப்பாடு\nClassification", "ஹெக்டேர்\nHectares", "ஏக்கர்\nAcres", "கிஸ்து / வரி\nKist (Rs.)"],
+        cfg["land_rows"], FONTS["sans_b"](16), FONTS["sans"](17), hdr_fill=(226, 228, 232), pad_y=9
+    ) + 28
 
     if cfg.get("notes"):
-        d.rectangle((95, y, PAGE_W - 95, y + 115), fill=(246, 240, 220), outline=(140, 110, 45), width=2)
-        d.text((115, y + 16), "REVENUE OFFICE / SYSTEM OBSERVATION:", fill=(120, 75, 10), font=FONTS["sans_b"](18))
-        draw_wrapped_text(d, 115, y + 48, cfg["notes"], FONTS["mono"](17), 1170, (40, 35, 20), 6)
+        d = ImageDraw.Draw(img)
+        box_top = y
+        d.rectangle((95, box_top, PAGE_W - 95, box_top + 138), fill=(246, 240, 220), outline=(140, 110, 45), width=2)
+        draw_text_auto(img, (115, box_top + 14), "வருவாய்த் துறை குறிப்பு / REVENUE OFFICE OBSERVATION:", FONTS["sans_b"](18), (120, 75, 10), bold=True)
+        draw_wrapped_text(img, 115, box_top + 48, cfg["notes"], FONTS["sans"](17), 1170, (40, 35, 20), 6)
 
     # QR Code mock + Digital Verification Box
+    d = ImageDraw.Draw(img)
     qr_x, qr_y = 105, PAGE_H - 340
     d.rectangle((qr_x, qr_y, qr_x + 170, qr_y + 170), outline=ink, width=2)
     cell = 10
@@ -1049,24 +1381,26 @@ def build_patta_chitta_pdf(out_pdf: Path, cfg: Dict) -> None:
         for col in range(15):
             if (r < 4 and col < 4) or (r < 4 and col > 10) or (r > 10 and col < 4) or RNG.random() > 0.52:
                 d.rectangle((qr_x + 10 + col * cell, qr_y + 10 + r * cell, qr_x + 10 + (col + 1) * cell - 1, qr_y + 10 + (r + 1) * cell - 1), fill=ink)
-    d.text((qr_x, qr_y + 180), "TN e-Services Verify", fill=(60, 60, 60), font=FONTS["mono"](14))
+    draw_text_auto(img, (qr_x, qr_y + 180), "TN e-Services சரிபார்ப்பு", FONTS["sans"](14), (60, 60, 60))
 
-    d.rectangle((830, qr_y + 10, PAGE_W - 105, qr_y + 175), outline=(45, 95, 55), width=2)
-    d.text((850, qr_y + 25), "DIGITALLY VERIFIED / TALUK RECORD", fill=(35, 95, 45), font=FONTS["sans_b"](17))
-    d.text((850, qr_y + 62), f"Zonal Deputy Tahsildar, {cfg['taluk']}", fill=ink, font=FONTS["sans"](18))
-    d.text((850, qr_y + 94), f"Signed On: {cfg['issue_date']}", fill=ink, font=FONTS["mono"](17))
-    d.text((850, qr_y + 126), "Note: Patta is a revenue record only.", fill=(80, 80, 85), font=FONTS["sans"](15))
+    d.rectangle((798, qr_y + 10, PAGE_W - 96, qr_y + 178), outline=(45, 95, 55), width=2)
+    draw_text_auto(img, (814, qr_y + 22), "மின்-சரிபார்க்கப்பட்டது / DIGITALLY VERIFIED", FONTS["sans_b"](16), (35, 95, 45), bold=True)
+    tahsildar_txt = f"மண்டல துணை வட்டாட்சியர் / Zonal Dy. Tahsildar, {cfg['taluk']}"
+    f_tah = fit_font_for_width(d, tahsildar_txt, FONTS["sans"], 15, (PAGE_W - 96) - 828, min_size=12)
+    draw_text_auto(img, (814, qr_y + 58), tahsildar_txt, f_tah, ink)
+    draw_text_auto(img, (814, qr_y + 92), f"ஒப்பம் நாள் / Signed On: {cfg['issue_date']}", FONTS["sans"](16), ink)
+    draw_text_auto(img, (814, qr_y + 128), "குறிப்பு: பட்டா வருவாய் ஆவணம் மட்டுமே.", FONTS["sans"](15), (80, 80, 85))
 
     img = draw_circular_stamp(
-        img, 670, PAGE_H - 250, 88,
-        top_text=f"TALUK OFFICE {cfg['taluk'].upper()}",
+        img, 660, PAGE_H - 250, 96,
+        top_text=f"வட்டாட்சியர் அலுவலகம், {cfg['taluk_ta']}",
         center_text="TAHSILDAR SEAL",
-        bottom_text=cfg["district"].upper(),
+        bottom_text=f"{cfg['taluk'].upper()}, {cfg['district'].upper()}",
         ink_rgba=(32, 65, 145, 190),
     )
     img = draw_rect_stamp(
-        img, 315, PAGE_H - 285, 250, 72,
-        ["CERTIFIED TRUE COPY", f"TALUK: {cfg['taluk'].upper()}"],
+        img, 305, PAGE_H - 285, 255, 78,
+        ["சான்றொப்ப நகல் / CERTIFIED COPY", f"வட்டம் / TALUK: {cfg['taluk'].upper()}"],
         ink_rgba=(138, 32, 42, 180),
         font_size=14,
     )
@@ -1082,7 +1416,7 @@ def build_patta_chitta_pdf(out_pdf: Path, cfg: Dict) -> None:
 
 
 def build_vao_adangal_png(out_png: Path, cfg: Dict) -> None:
-    """Generate a scanned VAO Adangal register PNG with jagged human handwriting & distressed seal."""
+    """Generate a scanned bilingual VAO Adangal register PNG with jagged Tamil+English handwriting & seal."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     paper_rgb = (234, 226, 204)  # Aged VAO ledger paper
     img = create_aged_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, mottle_strength=9.5, fiber_strength=4.5)
@@ -1090,87 +1424,99 @@ def build_vao_adangal_png(out_png: Path, cfg: Dict) -> None:
     ink = (25, 25, 30)
 
     d.rectangle((62, 65, PAGE_W - 60, PAGE_H - 70), outline=(70, 55, 40), width=3)
-    d.text((310, 95), "VILLAGE ACCOUNT NO. 2 — ADANGAL EXTRACT (VAO REGISTER)", fill=ink, font=FONTS["serif_b"](25))
-    d.text((385, 138), f"District: {cfg['district']}  |  Taluk: {cfg['taluk']}  |  Village: {cfg['village']}", fill=ink, font=FONTS["serif"](20))
-    d.text((455, 172), f"Fasli Year: {cfg['fasli']}  |  Extract Date: {cfg['extract_date']}", fill=(60, 55, 50), font=FONTS["mono"](18))
-    d.line((75, 210, PAGE_W - 75, 210), fill=(70, 55, 40), width=2)
 
-    y = 240
+    h1 = "கிராமக் கணக்கு எண். 2 — அடங்கல் பதிவேடு"
+    h2 = "(VILLAGE ACCOUNT NO. 2 — ADANGAL EXTRACT)"
+    h3 = (
+        f"மாவட்டம் (District): {cfg['district_ta']} ({cfg['district']})  |  "
+        f"வட்டம் (Taluk): {cfg['taluk_ta']} ({cfg['taluk']})  |  "
+        f"கிராமம் (Village): {cfg['village_ta']} ({cfg['village']})"
+    )
+    h4 = f"பசலி ஆண்டு (Fasli Year): {cfg['fasli']}  |  நாள் (Extract Date): {cfg['extract_date']}"
+
+    draw_centered_text_auto(img, PAGE_W // 2, 82, h1, FONTS["sans_b"](25), ink, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 118, h2, FONTS["serif_b"](21), ink, bold=True)
+    f_h3 = fit_font_for_width(d, h3, FONTS["sans"], 18, PAGE_W - 180, min_size=14)
+    draw_centered_text_auto(img, PAGE_W // 2, 152, h3, f_h3, ink)
+    draw_centered_text_auto(img, PAGE_W // 2, 184, h4, FONTS["sans"](17), (60, 55, 50))
+    d.line((75, 222, PAGE_W - 75, 222), fill=(70, 55, 40), width=2)
+
+    y = 248
     y = draw_table(
-        d, 85, y, [135, 135, 195, 150, 210],
-        ["Survey No.", "Patta No.", "Registered Pattadar", "Extent (Ac)", "Crop / Land Use"],
-        cfg["rows"], FONTS["sans_b"](16), FONTS["mono"](16), hdr_fill=(222, 214, 192),
+        img, 82, y, [130, 125, 215, 160, 200],
+        ["புல எண்\nSurvey No.", "பட்டா எண்\nPatta No.", "பட்டாதாரர் பெயர்\nPattadar", "பரப்பளவு\nExtent", "சாகுபடி / பயன்பாடு\nCrop / Land Use"],
+        cfg["rows"], FONTS["sans_b"](15), FONTS["sans"](15), hdr_fill=(222, 214, 192), pad_x=8, pad_y=8
+    ) + 28
+
+    y = draw_table(
+        img, 82, y, [275, 555],
+        ["பதிவேடு விவரம் / Register Field", "கிராம நிர்வாகப் பதிவு / VAO Ledger Entry"],
+        cfg["ledger_details"], FONTS["sans_b"](16), FONTS["sans"](16), hdr_fill=(222, 214, 192), pad_x=8, pad_y=9
     ) + 34
 
-    y = draw_table(
-        d, 85, y, [270, 555],
-        ["Register Field", "VAO Ledger Entry"],
-        cfg["ledger_details"], FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(222, 214, 192),
-    ) + 46
-
-    # Red margin vertical rule + handwritten VAO annotations
+    # Red margin vertical rule + handwritten bilingual VAO annotations
     blue_pen = (18, 42, 138)
     red_pen = (165, 24, 34)
-    d.line((932, 240, 932, 910), fill=red_pen, width=3)
+    d = ImageDraw.Draw(img)
+    d.line((928, 248, 928, 960), fill=red_pen, width=3)
 
     img, _ = draw_realistic_handwriting(
-        img, 950, 246, "VAO FIELD NOTE:",
-        font_size=22, ink_rgb=red_pen, max_width=355, seed_offset=11, line_slant_deg=-0.5
+        img, 946, 252, "VAO குறிப்பு / FIELD NOTE:",
+        font_size=21, ink_rgb=red_pen, max_width=365, seed_offset=11, line_slant_deg=-0.5
     )
 
-    my = 298
+    my = 304
     for idx, line in enumerate(cfg["margin_note_lines"]):
         img, my = draw_realistic_handwriting(
-            img, 952, my, line,
-            font_size=20, ink_rgb=blue_pen, max_width=355, line_spacing=10,
+            img, 948, my, line,
+            font_size=19, ink_rgb=blue_pen, max_width=365, line_spacing=10,
             seed_offset=20 + idx * 13,
-            double_underline_phrases=["ABSENT", "Patta 814!"],
+            double_underline_phrases=["ABSENT", "பட்டா 814-ல்", "செய்யப்படவில்லை!"],
             line_slant_deg=-0.35,
         )
-        my += 14
+        my += 12
 
     # Bottom handwritten inspection & kist endorsement box
+    box_top = max(y, 920)
+    box_h = 460
     d = ImageDraw.Draw(img)
-    d.rectangle((85, y, 912, y + 405), outline=blue_pen, width=2)
+    d.rectangle((82, box_top, 910, box_top + box_h), outline=blue_pen, width=2)
     img, _ = draw_realistic_handwriting(
-        img, 102, y + 18, "VAO Inspection & Kist Endorsement (Handwritten):",
-        font_size=22, ink_rgb=red_pen, max_width=780, seed_offset=55
+        img, 100, box_top + 16, "VAO ஆய்வு & கிஸ்து குறிப்பு / Inspection Note (Handwritten):",
+        font_size=20, ink_rgb=red_pen, max_width=790, seed_offset=55
     )
     d = ImageDraw.Draw(img)
-    d.line((102, y + 54, 650, y + 54), fill=red_pen, width=2)
+    d.line((100, box_top + 52, 740, box_top + 52), fill=red_pen, width=2)
 
-    by = y + 78
+    by = box_top + 74
     for idx, line in enumerate(cfg["bottom_note_lines"]):
-        sr = ("2011", "2012") if idx == 0 else None
         img, by = draw_realistic_handwriting(
-            img, 104, by, line,
-            font_size=22, ink_rgb=blue_pen, max_width=780, line_spacing=12,
+            img, 102, by, line,
+            font_size=20, ink_rgb=blue_pen, max_width=790, line_spacing=11,
             seed_offset=80 + idx * 17,
-            double_underline_phrases=["Rs. 420/-", "oral family split"],
-            strike_replace=sr,
-            line_slant_deg=0.3,
+            double_underline_phrases=["Rs. 420/-", "oral family split", "வாய்மொழி பாகப்பிரிவினை"],
+            line_slant_deg=0.25,
         )
-        by += 16
+        by += 14
 
-    # Jagged VAO signature + distressed VAO round seal + Certified True Copy stamp
+    # Jagged VAO signature + distressed bilingual VAO round seal + Certified True Copy stamp
     img, _ = draw_realistic_handwriting(
-        img, 960, y + 255, f"Sd/- {cfg['vao_name']}",
-        font_size=25, ink_rgb=blue_pen, max_width=360, seed_offset=99, line_slant_deg=-1.8
+        img, 950, box_top + 275, f"Sd/- {cfg['vao_name']}",
+        font_size=23, ink_rgb=blue_pen, max_width=370, seed_offset=99, line_slant_deg=-1.8
     )
-    d = ImageDraw.Draw(img)
-    d.text((952, y + 300), "Village Administrative Officer", fill=ink, font=FONTS["sans"](17))
-    d.text((952, y + 328), f"{cfg['village']} Village", fill=ink, font=FONTS["sans"](17))
+    draw_text_auto(img, (946, box_top + 320), f"கிராம நிர்வாக அலுவலர் / VAO", FONTS["sans"](16), ink)
+    draw_text_auto(img, (946, box_top + 348), f"{cfg['village_ta']} ({cfg['village']} Village)", FONTS["sans"](16), ink)
 
     img = draw_circular_stamp(
-        img, 1110, y + 145, 86,
-        top_text="VAO SEAL",
-        center_text=cfg["village"].upper(),
-        bottom_text=cfg["taluk"].upper(),
+        img, 1120, box_top + 145, 98,
+        top_text=f"கிராம நிர்வாக அலுவலர், {cfg['village_ta']}",
+        center_text=f"VAO SEAL, {cfg['village'].upper()}",
+        bottom_text=f"{cfg['taluk_ta']} / {cfg['taluk'].upper()}",
         ink_rgba=(28, 48, 138, 190),
     )
     img = draw_rect_stamp(
-        img, 105, y + 435, 315, 74,
-        ["CERTIFIED TRUE COPY", f"VAO, {cfg['village'].upper()}"],
+        img, 102, box_top + box_h + 26, 365, 76,
+        ["உண்மை நகல் / CERTIFIED TRUE COPY", f"VAO, {cfg['village_ta']} ({cfg['village'].upper()})"],
         ink_rgba=(132, 26, 36, 180),
         font_size=15,
     )
@@ -1189,29 +1535,36 @@ def build_vao_adangal_png(out_png: Path, cfg: Dict) -> None:
 
 
 def build_ec_pdf(out_pdf: Path, cfg: Dict) -> None:
-    """Generate a scanned Sub-Registrar Encumbrance Certificate (EC / Villangam) PDF."""
+    """Generate a scanned bilingual Sub-Registrar Encumbrance Certificate (EC / வில்லங்கச் சான்று) PDF."""
     paper_rgb = (242, 239, 230)
     img = create_aged_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, mottle_strength=5.8, fiber_strength=3.2)
     d = ImageDraw.Draw(img)
     ink = (20, 24, 30)
 
     d.rectangle((66, 66, PAGE_W - 66, PAGE_H - 74), outline=(45, 55, 70), width=3)
-    d.rectangle((66, 66, PAGE_W - 66, 215), fill=(224, 229, 236), outline=(45, 55, 70), width=3)
+    d.rectangle((66, 66, PAGE_W - 66, 232), fill=(224, 229, 236), outline=(45, 55, 70), width=3)
 
-    d.text((310, 86), "REGISTRATION DEPARTMENT — GOVERNMENT OF TAMIL NADU", fill=(20, 40, 85), font=FONTS["sans_b"](24))
-    d.text((340, 125), "CERTIFICATE OF ENCUMBRANCE ON PROPERTY (FORM NO. 15)", fill=ink, font=FONTS["sans_b"](21))
-    d.text((365, 166), f"SRO: {cfg['sro']}  |  Certificate No: {cfg['cert_no']}  |  Dated: {cfg['issue_date']}", fill=(55, 65, 80), font=FONTS["mono"](18))
+    ec_h1 = "பதிவுத் துறை, தமிழ்நாடு அரசு / REGISTRATION DEPARTMENT — GOVT. OF TAMIL NADU"
+    f_eh1 = fit_font_for_width(d, ec_h1, FONTS["sans_b"], 22, PAGE_W - 170, min_size=15, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 82, ec_h1, f_eh1, (20, 40, 85), bold=True)
 
-    y = 240
+    ec_h2 = "வில்லங்கச் சான்று (ENCUMBRANCE CERTIFICATE — FORM NO. 15)"
+    f_eh2 = fit_font_for_width(d, ec_h2, FONTS["sans_b"], 22, PAGE_W - 170, min_size=15, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 124, ec_h2, f_eh2, ink, bold=True)
+
+    ec_h3 = f"சார்பதிவகம் (SRO): {cfg['sro']}  |  சான்று எண் (Cert No): {cfg['cert_no']}  |  நாள்: {cfg['issue_date']}"
+    draw_centered_text_auto(img, PAGE_W // 2, 172, ec_h3, FONTS["sans"](17), (55, 65, 80))
+
+    y = 256
     hdr_rows = [
-        ["Search Period", cfg["period"], "Village & Taluk", f"{cfg['village']}, {cfg['taluk']}"],
-        ["Survey / Sub-Div No.", cfg["survey_no"], "Extent Searched", cfg["extent"]],
-        ["Total Entries Found", str(len(cfg["entries"])), "Applicant", cfg["applicant"]],
+        ["தேடல் காலம்\n(Search Period)", cfg["period"], "கிராமம் & வட்டம்\n(Village & Taluk)", f"{cfg['village_ta']} ({cfg['village']}), {cfg['taluk_ta']} ({cfg['taluk']})"],
+        ["சர்வே எண்\n(Survey / Sub-Div No.)", cfg["survey_no"], "விஸ்தீரணம்\n(Extent Searched)", cfg["extent"]],
+        ["மொத்த பதிவுகள்\n(Total Entries Found)", str(len(cfg["entries"])), "விண்ணப்பதாரர்\n(Applicant)", cfg["applicant"]],
     ]
-    y = draw_table(d, 88, y, [240, 380, 230, 375], None, hdr_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(226, 224, 216)) + 30
+    y = draw_table(img, 88, y, [255, 365, 245, 360], None, hdr_rows, FONTS["sans_b"](16), FONTS["sans"](16), hdr_fill=(226, 224, 216), pad_y=8) + 28
 
-    d.text((88, y), "INDEX OF REGISTERED TRANSACTIONS / ENCUMBRANCES:", fill=(20, 40, 85), font=FONTS["sans_b"](20))
-    y += 32
+    draw_text_auto(img, (88, y), "பதிவு செய்யப்பட்ட பரிவர்த்தனைகள் / INDEX OF REGISTERED TRANSACTIONS:", FONTS["sans_b"](19), (20, 40, 85), bold=True)
+    y += 34
 
     ec_rows = []
     for idx, e in enumerate(cfg["entries"], 1):
@@ -1226,29 +1579,39 @@ def build_ec_pdf(out_pdf: Path, cfg: Dict) -> None:
         ])
 
     y = draw_table(
-        d, 88, y, [55, 160, 165, 200, 215, 165, 265],
-        ["Sl", "Doc No & Date", "Nature", "Executant(s)", "Claimant(s)", "Vol / Value", "Property & Status"],
-        ec_rows, FONTS["sans_b"](15), FONTS["mono"](15), hdr_fill=(224, 228, 232), pad_x=8, pad_y=10,
-    ) + 35
+        img, 88, y, [70, 165, 165, 195, 210, 165, 255],
+        [
+            "வ.எண்\n(Sl.No)",
+            "ஆவண எண் & ஆண்டு\n(Doc No & Year)",
+            "ஆவணத் தன்மை\n(Nature)",
+            "எழுதிக் கொடுத்தவர்\n(Executant)",
+            "எழுதி வாங்கியவர்\n(Claimant)",
+            "தொகுதி / மதிப்பு\n(Vol / Value)",
+            "சொத்து விவரம்\n(Property Details)",
+        ],
+        ec_rows, FONTS["sans_b"](14), FONTS["sans"](15), hdr_fill=(224, 228, 232), pad_x=7, pad_y=9,
+    ) + 32
 
-    d.rectangle((88, y, PAGE_W - 88, y + 140), fill=(246, 241, 226), outline=(110, 95, 70), width=2)
-    d.text((108, y + 15), "CERTIFICATE SUMMARY & SEARCH DECLARATION:", fill=ink, font=FONTS["sans_b"](18))
-    draw_wrapped_text(d, 108, y + 48, cfg["summary_note"], FONTS["sans"](18), 1185, ink, 7)
+    d = ImageDraw.Draw(img)
+    d.rectangle((88, y, PAGE_W - 88, y + 148), fill=(246, 241, 226), outline=(110, 95, 70), width=2)
+    draw_text_auto(img, (108, y + 14), "சான்று சுருக்கம் & தேடல் உறுதிமொழி / CERTIFICATE SUMMARY & SEARCH DECLARATION:", FONTS["sans_b"](17), ink, bold=True)
+    draw_wrapped_text(img, 108, y + 48, cfg["summary_note"], FONTS["sans"](17), 1185, ink, 7)
 
     img = draw_rect_stamp(
-        img, 105, PAGE_H - 255, 560, 118,
+        img, 105, PAGE_H - 255, 600, 122,
         [
-            f"SUB-REGISTRAR OFFICE: {cfg['sro'].upper()}",
-            f"EC PERIOD: {cfg['period']}",
-            f"ENTRIES CERTIFIED: {len(cfg['entries'])}",
+            f"சார்பதிவாளர் அலுவலகம் / SRO: {cfg['sro_ta']} ({cfg['sro'].upper()})",
+            f"தேடல் காலம் / EC PERIOD: {cfg['period']}",
+            f"பதிவுகள் / ENTRIES CERTIFIED: {len(cfg['entries'])}",
         ],
         ink_rgba=(30, 55, 140, 190),
+        font_size=15,
     )
     img = draw_oval_sro_seal(
-        img, 1110, PAGE_H - 205, 112, 68,
-        top_text=cfg["sro"].upper(),
-        center_text="ENCUMBRANCE",
-        bottom_text="CERTIFIED",
+        img, 1095, PAGE_H - 205, 144, 72,
+        top_text=f"{cfg['sro_ta']} / {cfg['sro'].upper()}",
+        center_text="வில்லங்கச் சான்று / ENCUMBRANCE",
+        bottom_text="சான்றளிக்கப்பட்டது / CERTIFIED",
         ink_rgba=(135, 28, 35, 188),
     )
     img = apply_scan_effects(
@@ -1262,11 +1625,57 @@ def build_ec_pdf(out_pdf: Path, cfg: Dict) -> None:
     images_to_pdf([img], out_pdf)
 
 
+def _make_label_box_rgba(
+    text: str,
+    font_size: int = 18,
+    bold: bool = True,
+    text_rgb: Tuple[int, int, int] = (17, 24, 39),
+    bg_rgba: Optional[Tuple[int, int, int, int]] = (245, 241, 230, 235),
+    edge_rgba: Optional[Tuple[int, int, int, int]] = (75, 85, 99, 255),
+    edge_w: int = 2,
+    pad_x: int = 12,
+    pad_y: int = 8,
+    rot_deg: float = 0.0,
+) -> Image.Image:
+    """Render a multi-line HarfBuzz-shaped Tamil+English label box as an RGBA image for FMB plots."""
+    lines = str(text).split("\n")
+    dummy_d = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    font = FONTS["sans_b"](font_size) if bold else FONTS["sans"](font_size)
+
+    line_sizes = [measure_text_auto(dummy_d, ln, font, bold=bold) for ln in lines]
+    max_w = max((w for w, _ in line_sizes), default=20)
+    line_h = max(font_size + 6, max((h for _, h in line_sizes), default=font_size + 6))
+    box_w = max_w + pad_x * 2
+    box_h = len(lines) * line_h + pad_y * 2
+
+    box = Image.new("RGBA", (box_w + 4, box_h + 4), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(box)
+    if bg_rgba is not None or edge_rgba is not None:
+        bd.rounded_rectangle(
+            (2, 2, box_w + 1, box_h + 1),
+            radius=8,
+            fill=bg_rgba,
+            outline=edge_rgba,
+            width=edge_w if edge_rgba is not None else 0,
+        )
+
+    cy = 2 + pad_y
+    for ln, (lw, _) in zip(lines, line_sizes):
+        lx = 2 + (box_w - lw) / 2.0
+        draw_text_auto(box, (lx, cy), ln, font, (*text_rgb, 255), bold=bold)
+        cy += line_h
+
+    if abs(rot_deg) > 0.5:
+        box = box.rotate(rot_deg, resample=Image.BICUBIC, expand=True)
+    return box
+
+
 def build_fmb_sketch_png(out_png: Path, cfg: Dict) -> None:
-    """Render sharp vector FMB geometry onto toned survey paper with hand-lettered notes & distressed seal."""
+    """Render sharp vector FMB geometry onto toned survey paper with HarfBuzz Tamil labels & seal."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     survey_bg = "#F1EAD7"
-    fig, ax = plt.subplots(figsize=(10.5, 8.2), dpi=170)
+    dpi = 170
+    fig, ax = plt.subplots(figsize=(10.5, 8.6), dpi=dpi)
     fig.patch.set_facecolor(survey_bg)
     ax.set_facecolor(survey_bg)
 
@@ -1280,30 +1689,40 @@ def build_fmb_sketch_png(out_png: Path, cfg: Dict) -> None:
     for sx1, sy1, sx2, sy2 in cfg.get("subdiv_lines", []):
         ax.plot([sx1, sx2], [sy1, sy2], linestyle="-.", color="#15803D", linewidth=1.6)
 
+    zoom = 72.0 / dpi  # 1:1 pixel mapping inside matplotlib figure
+
     for lx, ly, txt, rot in cfg["edge_labels"]:
-        ax.text(lx, ly, txt, fontsize=10.5, fontweight="bold", color="#111827", ha="center", va="center", rotation=rot,
-                bbox=dict(boxstyle="round,pad=0.22", facecolor=survey_bg, edgecolor="none", alpha=0.88))
+        lbl_im = _make_label_box_rgba(
+            txt, font_size=16, bold=True, text_rgb=(17, 24, 39),
+            bg_rgba=(241, 234, 215, 225), edge_rgba=None, pad_x=6, pad_y=4, rot_deg=rot,
+        )
+        ax.add_artist(AnnotationBbox(OffsetImage(np.asarray(lbl_im), zoom=zoom), (lx, ly), frameon=False))
 
     cx, cy = cfg["center_pos"]
-    ax.text(cx, cy, cfg["center_label"], fontsize=13, fontweight="bold", color="#111827", ha="center", va="center",
-            bbox=dict(boxstyle="round,pad=0.45", facecolor="#FAF7EE", edgecolor="#374151", linewidth=1.3))
+    ctr_im = _make_label_box_rgba(
+        cfg["center_label"], font_size=19, bold=True, text_rgb=(17, 24, 39),
+        bg_rgba=(250, 247, 238, 242), edge_rgba=(55, 65, 81, 255), edge_w=2, pad_x=14, pad_y=10,
+    )
+    ax.add_artist(AnnotationBbox(OffsetImage(np.asarray(ctr_im), zoom=zoom), (cx, cy), frameon=False))
 
     for nx, ny, ntxt, is_conflict in cfg["neighbors"]:
-        edge_col = "#B91C1C" if is_conflict else "#4B5563"
-        bg_col = "#FEE2E2" if is_conflict else "#F5F1E6"
-        txt_col = "#991B1B" if is_conflict else "#1F2937"
-        ax.text(nx, ny, ntxt, fontsize=11, fontweight="bold", color=txt_col, ha="center", va="center",
-                bbox=dict(boxstyle="round,pad=0.35", facecolor=bg_col, edgecolor=edge_col, linewidth=1.2))
+        edge_col = (185, 28, 28, 255) if is_conflict else (75, 85, 99, 255)
+        bg_col = (254, 226, 226, 242) if is_conflict else (245, 241, 230, 240)
+        txt_col = (153, 27, 27) if is_conflict else (31, 41, 55)
+        nb_im = _make_label_box_rgba(
+            ntxt, font_size=16, bold=True, text_rgb=txt_col,
+            bg_rgba=bg_col, edge_rgba=edge_col, edge_w=2, pad_x=11, pad_y=7,
+        )
+        ax.add_artist(AnnotationBbox(OffsetImage(np.asarray(nb_im), zoom=zoom), (nx, ny), frameon=False))
 
-    ax.annotate("N", xy=(9.3, 8.7), xytext=(9.3, 7.3),
-                arrowprops=dict(facecolor="#111827", width=2.5, headwidth=10),
-                fontsize=14, fontweight="bold", ha="center", va="bottom", color="#111827")
-
-    ax.set_title(
-        f"FIELD MEASUREMENT BOOK (FMB) SKETCH — {cfg['title']}\n"
-        f"District: {cfg['district']}  |  Taluk: {cfg['taluk']}  |  Village: {cfg['village']}  |  Scale: 1:1000 (Metric Links)",
-        fontsize=12, fontweight="bold", pad=14, color="#111827"
+    ax.annotate("", xy=(9.45, 8.85), xytext=(9.45, 7.65),
+                arrowprops=dict(facecolor="#111827", width=2.5, headwidth=10))
+    n_im = _make_label_box_rgba(
+        "வடக்கு / N", font_size=16, bold=True, text_rgb=(17, 24, 39),
+        bg_rgba=(241, 234, 215, 220), edge_rgba=None, pad_x=4, pad_y=2,
     )
+    ax.add_artist(AnnotationBbox(OffsetImage(np.asarray(n_im), zoom=zoom), (9.45, 7.35), frameon=False))
+
     ax.set_xlim(0, 10.5)
     ax.set_ylim(0, 9.5)
     ax.set_xticks([])
@@ -1313,31 +1732,45 @@ def build_fmb_sketch_png(out_png: Path, cfg: Dict) -> None:
         spine.set_color("#374151")
 
     ax.legend(loc="lower left", frameon=True, facecolor="#FAF7EE", edgecolor="#9CA3AF", fontsize=9.5)
-    plt.tight_layout()
+    fig.subplots_adjust(top=0.87, bottom=0.05, left=0.04, right=0.96)
 
     buf = io.BytesIO()
-    fig.savefig(buf, format="PNG", dpi=170)
+    fig.savefig(buf, format="PNG", dpi=dpi)
     plt.close(fig)
     buf.seek(0)
 
     im = Image.open(buf).convert("RGB")
-    # Hand-lettered surveyor link annotation in bottom-right margin
+    d_im = ImageDraw.Draw(im)
+
+    # Bilingual FMB Sketch Title rendered via HarfBuzz at top margin
+    t1 = cfg["title_bi"]
+    t2 = (
+        f"மாவட்டம் (District): {cfg['district_ta']} ({cfg['district']})  |  "
+        f"வட்டம் (Taluk): {cfg['taluk_ta']} ({cfg['taluk']})  |  "
+        f"கிராமம் (Village): {cfg['village_ta']} ({cfg['village']})  |  அளவு: 1:1000"
+    )
+    f_t1 = fit_font_for_width(d_im, t1, FONTS["sans_b"], 24, im.width - 120, min_size=16, bold=True)
+    f_t2 = fit_font_for_width(d_im, t2, FONTS["sans"], 18, im.width - 120, min_size=13)
+    draw_centered_text_auto(im, im.width // 2, 34, t1, f_t1, (17, 24, 39), bold=True)
+    draw_centered_text_auto(im, im.width // 2, 74, t2, f_t2, (31, 41, 55))
+
+    # Hand-lettered surveyor link annotation in bottom-right margin (clear of SOUTH box and circular seal)
     if cfg.get("surveyor_hand_note"):
         im, _ = draw_realistic_handwriting(
-            im, 1080, im.height - 270, cfg["surveyor_hand_note"],
-            font_size=18, ink_rgb=(20, 44, 138), max_width=560, seed_offset=410, line_slant_deg=-0.8
+            im, 1140, im.height - 322, cfg["surveyor_hand_note"],
+            font_size=16, ink_rgb=(20, 44, 138), max_width=560, line_spacing=8, seed_offset=410, line_slant_deg=-0.8
         )
 
     im = draw_circular_stamp(
-        im, im.width - 185, im.height - 150, 74,
-        top_text="TALUK SURVEY",
-        center_text="FMB EXTRACT",
-        bottom_text=cfg["taluk"].upper(),
+        im, im.width - 175, im.height - 148, 84,
+        top_text="நில அளவைத் துறை",
+        center_text="TALUK SURVEY / FMB",
+        bottom_text=f"{cfg['taluk_ta']} / {cfg['taluk'].upper()}",
         ink_rgba=(28, 54, 138, 190),
     )
     im = draw_rect_stamp(
-        im, 95, 118, 255, 68,
-        ["CERTIFIED FMB COPY", f"TALUK: {cfg['taluk'].upper()}"],
+        im, 95, 195, 310, 74,
+        ["சான்றளிக்கப்பட்ட புலப்படம் / FMB COPY", f"வட்டம் / TALUK: {cfg['taluk'].upper()}"],
         ink_rgba=(132, 28, 36, 175),
         font_size=13,
     )
@@ -1366,6 +1799,7 @@ def generate_bundle_a() -> None:
             "year": 1994,
             "stamp_value": "100",
             "stamp_words": "ONE HUNDRED RUPEES",
+            "stamp_words_ta": "நூறு ரூபாய்",
             "stamp_serial": "AA 482910",
             "treasury": "Tambaram Sub-Treasury",
             "stamp_date": "11-07-1994",
@@ -1375,6 +1809,7 @@ def generate_bundle_a() -> None:
             "doc_no": "1482/1994",
             "fee_receipt": "TBM/94/08921",
             "sro": "SRO Tambaram",
+            "sro_ta": "சார்பதிவாளர் அலுவலகம், தாம்பரம்",
             "reg_date": "14-07-1994",
             "reg_date_words": "Fourteenth day of July, One Thousand Nine Hundred and Ninety-Four",
             "vendor_name": "M. Loganathan",
@@ -1384,22 +1819,30 @@ def generate_bundle_a() -> None:
             "vendee_relation": "S/o Krishnamoorthy Iyer, aged 44 years",
             "vendee_address": "No. 28, Bharathi Nagar, Madambakkam, Tambaram - 600126",
             "district": "Chengalpattu",
+            "district_ta": "செங்கல்பட்டு",
             "reg_district": "Chennai South",
+            "reg_district_ta": "தென் சென்னை",
             "taluk": "Tambaram",
+            "taluk_ta": "தாம்பரம்",
             "village": "Madambakkam",
+            "village_ta": "மாடம்பாக்கம்",
             "prior_title": "Registered Sale Deed Doc No. 618/1976 at SRO Tambaram",
             "consideration": "1,85,000",
             "consideration_words": "Rupees One Lakh Eighty-Five Thousand Only",
+            "survey_short": "142/3B",
             "survey_label": "Survey No. 142/3B",
+            "survey_label_bi": "சர்வே எண் / Survey No. 142/3B",
             "classification": "Ryotwari Punja (Dry Agricultural Land)",
+            "classification_bi": "ரயத்வாரி புஞ்சை நிலம் / Ryotwari Punja (Dry Land)",
             "extent_acres": 1.40,
             "extent_hectares": 0.565,
             "prior_patta": "Patta No. 412 (Vendor's Patta)",
+            "prior_patta_bi": "பட்டா எண் / Patta No. 412 (விற்பனையாளர் பட்டா)",
             "boundaries": {
-                "north": "Survey No. 142/3A (Land belonging to R. Venkataraman)",
-                "south": "Survey No. 142/4 (Panchayat Cart Track / Road)",
-                "east": "Survey No. 143/1 (Dry land of S. Natarajan)",
-                "west": "Survey No. 141/2 (Irrigation Channel & Land of P. Murugan)",
+                "north": "வடக்கு / North: சர்வே எண் 142/3A (Survey No. 142/3A — R. Venkataraman நிலம்)",
+                "south": "தெற்கு / South: சர்வே எண் 142/4 (Survey No. 142/4 — ஊராட்சி வண்டிப் பாதை / Cart Track)",
+                "east": "கிழக்கு / East: சர்வே எண் 143/1 (Survey No. 143/1 — S. Natarajan புஞ்சை நிலம்)",
+                "west": "மேற்கு / West: சர்வே எண் 141/2 (Survey No. 141/2 — வாய்க்கால் & P. Murugan நிலம்)",
             },
             "witness_1": "R. Soundararajan, S/o Ramasamy, Selaiyur",
             "witness_2": "P. Arumugam, S/o Perumal, Madambakkam",
@@ -1413,126 +1856,141 @@ def generate_bundle_a() -> None:
 
     build_patta_chitta_pdf(bdir / "02_taluk_patta_chitta_2025.pdf", {
         "district": "Chengalpattu",
+        "district_ta": "செங்கல்பட்டு",
         "taluk": "Tambaram",
+        "taluk_ta": "தாம்பரம்",
         "village": "Madambakkam",
+        "village_ta": "மாடம்பாக்கம்",
         "patta_no": "814",
+        "survey_subdiv_display": "142/3B (ஊரக ரயத்வாரி அளவை / Rural Ryotwari)",
         "issue_date": "18-11-2025",
         "ref_no": "TN-PAT-2025-814-1423B",
-        "survey_type": "Rural Ryotwari Survey",
-        "mutation_status": "UNMUTATED (Standing in Original Pattadar Name)",
+        "mutation_status": "மாற்றம் இல்லை / UNMUTATED (Standing in Original Pattadar Name)",
         "pattadars": [
-            ["1", "K. Subramaniyan", "Krishnamoorthy", "Original Pattadar (Reported Deceased 12-03-2011; no legal heir mutation recorded)"],
+            ["1", "கே. சுப்பிரமணியன் / K. Subramaniyan", "கிருஷ்ணமூர்த்தி ஐயர் / Krishnamoorthy Iyer", "Original Pattadar (இறப்பு 12-03-2011; வாரிசு மாற்றம் இல்லை / No legal heir mutation)"],
         ],
         "land_rows": [
-            ["142", "3B", "Punja (Dry)", "0.53.8", "1.33", "Rs. 4.80"],
+            ["142", "3B", "புஞ்சை / Punja (Dry)", "0.53.8 ஹெக்டேர்", "1.33 ஏக்கர்", "Rs. 4.80"],
         ],
         "notes": (
-            "Notice: Patta No. 814 continues in the name of K. Subramaniyan (spelling variant vs Sale Deed 'K. Subramanian'). "
-            "Taluk extent recorded as 1.33 Acres (0.53.8 Ha) vs 1.40 Acres recited in Doc 1482/1994."
+            "குறிப்பு / Notice: பட்டா எண் 814 இன்னும் கே. சுப்பிரமணியன் (K. Subramaniyan) பெயரில் உள்ளது "
+            "(பெயர் எழுத்து வேறுபாடு vs 1994 Sale Deed 'K. Subramanian'). "
+            "பரப்பளவு 0.53.8 ஹெக்டேர் (1.33 ஏக்கர் / Acres) vs 1.40 Acres in Doc 1482/1994."
         ),
         "skew": 0.65,
     })
 
     build_vao_adangal_png(bdir / "03_vao_adangal_handwritten_note.png", {
         "district": "Chengalpattu",
+        "district_ta": "செங்கல்பட்டு",
         "taluk": "Tambaram",
+        "taluk_ta": "தாம்பரம்",
         "village": "Madambakkam",
+        "village_ta": "மாடம்பாக்கம்",
         "fasli": "1434 (2024-2025)",
         "extract_date": "04-12-2025",
         "vao_name": "V. Muthukrishnan",
         "rows": [
-            ["142/3B", "814", "K. Subramaniyan\n(Deceased)", "1.33 Ac\n(0.53.8 Ha)", "Seasonal Millets /\nFallow"],
+            ["142/3B", "814", "கே. சுப்பிரமணியன்\nK. Subramaniyan (Deceased)", "1.33 ஏக்கர்\n(0.53.8 Ha)", "சிறுதானியம் / தரிசு\nSeasonal Millets"],
         ],
         "ledger_details": [
-            ["Kist Demand & Arrears", "Annual Kist Rs. 140/- | Pending Arrears: Rs. 420/- (Fasli 1432-1434 unpaid)"],
-            ["Enjoyment / Possession", "Jointly occupied by 3 local heirs (S. Raghavan, S. Prakash, S. Kavitha)"],
-            ["Registered Partition Ref.", "NONE PRODUCED IN VAO OFFICE"],
+            ["கிஸ்து & நிலுவை\nKist Demand & Arrears", "ஆண்டு கிஸ்து Rs. 140/- | நிலுவை (Pending Arrears): Rs. 420/- (Fasli 1432-1434)"],
+            ["அனுபவம் / சுவாதீனம்\nEnjoyment / Possession", "3 உள்ளூர் வாரிசுகள் (S. Raghavan, S. Prakash, S. Kavitha) கூட்டு அனுபவம்"],
+            ["பதிவு பாகப்பிரிவினை\nRegistered Partition Ref.", "இல்லை / NONE PRODUCED IN VAO OFFICE"],
         ],
         "margin_note_lines": [
-            "Pattadar K. Subramaniyan died 12/03/2011.",
-            "Legal heirs = 4 (3 local + 1 daughter D. Meenakshi settled in Singapore - ABSENT).",
-            "No Legal Heir mutation done in Patta 814!",
+            "பட்டாதாரர் K. Subramaniyan இறந்துவிட்டார் (12/03/2011).",
+            "வாரிசுகள் 4 பேர் (3 உள்ளூர் + மகள் D. Meenakshi, Singapore - ABSENT).",
+            "பட்டா 814-ல் வாரிசு மாற்றம் செய்யப்படவில்லை! (No Legal Heir mutation done!)",
         ],
         "bottom_note_lines": [
-            "Informal 2011 oral family split claimed by eldest son S. Raghavan among 3 resident heirs only.",
-            "4th co-heir (D. Meenakshi) never signed consent / no regd. Partition Deed or Release Deed produced.",
-            "Unpaid Kist Rs. 420/- pending for Fasli 1432-1434. Also check 2008 Coop Society loan notice.",
+            "2012-ல் மூத்த மகன் S. Raghavan மூலம் வாய்மொழி பாகப்பிரிவினை (oral family split) — 3 வாரிசுகள் மட்டும்.",
+            "4-வது வாரிசு D. Meenakshi சம்மதம் / பதிவு பாகப்பிரிவினை பத்திரம் இல்லை.",
+            "நிலுவை கிஸ்து Rs. 420/- (பசலி 1432-1434). 2008 கூட்டுறவு சங்க கடன் நோட்டீஸ் சரிபார்க்கவும்.",
         ],
     })
 
     build_ec_pdf(bdir / "04_subregistrar_ec_1990_2026.pdf", {
         "sro": "SRO Tambaram",
+        "sro_ta": "தாம்பரம்",
         "cert_no": "EC/TBM/2026/004192",
         "issue_date": "10-04-2026",
         "period": "01-01-1990 to 31-03-2026",
         "district": "Chengalpattu",
+        "district_ta": "செங்கல்பட்டு",
         "taluk": "Tambaram",
+        "taluk_ta": "தாம்பரம்",
         "village": "Madambakkam",
+        "village_ta": "மாடம்பாக்கம்",
         "survey_no": "142/3B",
-        "extent": "1.40 Acres (per Doc 1482/1994)",
+        "extent": "1.40 ஏக்கர் / Acres (per Doc 1482/1994)",
         "applicant": "S. Raghavan (Loan Applicant)",
         "entries": [
             {
                 "doc_no": "Doc 1482/1994",
                 "reg_date": "14-07-1994",
-                "nature": "Sale",
+                "nature": "கிரயம் / Sale",
                 "executant": "1. M. Loganathan",
                 "claimant": "1. K. Subramanian",
                 "vol_page": "Bk1 V1492/112",
                 "value": "Rs. 1,85,000",
-                "survey_extent": "S.No. 142/3B | 1.40 Acres",
-                "remarks": "Mother Title Conveyance",
+                "survey_extent": "சர்வே 142/3B | 1.40 Acres",
+                "remarks": "மூலப் பத்திரம் / Mother Title",
             },
             {
                 "doc_no": "Doc 3915/2008",
                 "reg_date": "22-08-2008",
-                "nature": "Simple Mortgage\n(Without Possession)",
+                "nature": "சாதா அடமானம்\nSimple Mortgage",
                 "executant": "1. K. Subramanian",
                 "claimant": "1. Tambaram Primary Agrl. Co-op Credit Society (PACCS)",
                 "vol_page": "Bk1 V3104/48",
                 "value": "Rs. 3,50,000",
-                "survey_extent": "S.No. 142/3B | 1.40 Acres",
-                "remarks": "ACTIVE - NO DISCHARGE RECEIPT REGISTERED",
+                "survey_extent": "சர்வே 142/3B | 1.40 Acres",
+                "remarks": "ACTIVE - கடன் தீர்வு ரசீது பதிவு இல்லை (NO DISCHARGE)",
             },
         ],
         "summary_note": (
-            "Search for Survey No. 142/3B (01-01-1990 to 31-03-2026) reveals 2 entries. "
-            "Doc No. 3915/2008 (Cooperative Society Mortgage) remains UNCANCELLED on record. "
-            "No registered Partition Deed, Release Deed, or Legal Heir Conveyance exists between 1994 and 2026."
+            "சர்வே எண் 142/3B (01-01-1990 முதல் 31-03-2026 வரை) தேடலில் 2 பதிவுகள் உள்ளன. "
+            "ஆவண எண் 3915/2008 (கூட்டுறவு சங்க அடமானம்) ரத்து செய்யப்படாமல் நிலுவையில் உள்ளது (UNCANCELLED). "
+            "1994–2026 இடையே பதிவு செய்யப்பட்ட பாகப்பிரிவினை / விடுதலைப் பத்திரம் இல்லை."
         ),
         "skew": -0.60,
     })
 
     build_fmb_sketch_png(bdir / "05_fmb_boundary_sketch.png", {
-        "title": "SURVEY NO. 142/3B (MADAMBAKKAM VILLAGE)",
+        "title_bi": "புலப்படச் சுவடி (FMB SKETCH) — சர்வே எண். 142/3B (மாடம்பாக்கம் கிராமம்)",
         "district": "Chengalpattu",
+        "district_ta": "செங்கல்பட்டு",
         "taluk": "Tambaram",
+        "taluk_ta": "தாம்பரம்",
         "village": "Madambakkam",
+        "village_ta": "மாடம்பாக்கம்",
         "poly_pts": [(2.2, 2.3), (8.0, 2.5), (8.3, 7.1), (2.5, 7.0)],
         "g_line": ((2.2, 2.3), (8.3, 7.1)),
         "offsets": [(2.5, 7.0, 5.2, 4.7), (8.0, 2.5, 5.3, 4.7)],
         "subdiv_lines": [(2.35, 4.7, 8.15, 4.8)],
         "edge_labels": [
-            (5.4, 7.32, "N: 84.2 m (421 Links)", 1),
-            (5.1, 2.08, "S: 85.0 m (425 Links)", 2),
-            (8.55, 4.8, "E: 64.5 m", 88),
-            (1.95, 4.65, "W: 63.8 m", 87),
+            (5.4, 7.35, "வடக்கு (N): 84.2 m (421 Links)", 1),
+            (5.1, 2.05, "தெற்கு (S): 85.0 m (425 Links)", 2),
+            (8.62, 4.8, "கிழக்கு (E): 64.5 m", 88),
+            (1.88, 4.65, "மேற்கு (W): 63.8 m", 87),
         ],
         "center_pos": (5.25, 5.3),
-        "center_label": "S.No. 142/3B\nArea: 0.53.8 Ha (1.33 Acres)\n(Informal Oral Split Line Dotted)",
+        "center_label": "சர்வே எண் / S.No. 142/3B\nபரப்பளவு: 0.53.8 ஹெக்டேர் (1.33 ஏக்கர் / Acres)\n(அங்கீகாரமற்ற வாய்மொழி பிரிவினைக் கோடு)",
         "neighbors": [
-            (5.4, 8.4, "NORTH: S.No. 142/3A (R. Venkataraman)", False),
-            (5.1, 1.1, "SOUTH: S.No. 142/4 (Cart Track / Road)", False),
-            (9.2, 4.8, "EAST\n143/1", False),
-            (1.0, 4.6, "WEST\n141/2", False),
+            (5.4, 8.45, "வடக்கு / NORTH: ச.எண் 142/3A (R. Venkataraman)", False),
+            (5.1, 1.05, "தெற்கு / SOUTH: ச.எண் 142/4 (வண்டிப் பாதை / Cart Track)", False),
+            (9.35, 4.8, "கிழக்கு / EAST\n143/1", False),
+            (0.95, 4.6, "மேற்கு / WEST\n141/2", False),
         ],
-        "surveyor_hand_note": "Chain check: 421x322 links = 0.53.8 Ha (1.33 Ac). Sub-div unapproved.",
+        "surveyor_hand_note": "அளவை சரிபார்ப்பு: 421x322 links = 0.53.8 Ha (1.33 Ac). Sub-div unapproved.",
     })
 
     gt_a = {
         "bundle_id": "bundle_a_unpartitioned_estate",
         "case_name": "Hero Demo Case — Unpartitioned Ancestral Estate with Deceased Pattadar & Area Drift",
         "case_type": "UNPARTITIONED_ESTATE",
+        "language_detected": ["ta", "en"],
         "jurisdiction": {
             "state": "Tamil Nadu",
             "district": "Chengalpattu",
@@ -1675,6 +2133,7 @@ def generate_bundle_b() -> None:
         "year": 1989,
         "stamp_value": "100",
         "stamp_words": "ONE HUNDRED RUPEES",
+        "stamp_words_ta": "நூறு ரூபாய்",
         "stamp_serial": "AB 119042",
         "treasury": "Sriperumbudur Sub-Treasury",
         "stamp_date": "05-05-1989",
@@ -1684,6 +2143,7 @@ def generate_bundle_b() -> None:
         "doc_no": "742/1989",
         "fee_receipt": "SRP/89/03104",
         "sro": "SRO Sriperumbudur",
+        "sro_ta": "சார்பதிவாளர் அலுவலகம், ஸ்ரீபெரும்புதூர்",
         "reg_date": "09-05-1989",
         "reg_date_words": "Ninth day of May, One Thousand Nine Hundred and Eighty-Nine",
         "vendor_name": "P. Thirumalai",
@@ -1693,22 +2153,30 @@ def generate_bundle_b() -> None:
         "vendee_relation": "S/o Ramalingam, aged 36 years",
         "vendee_address": "45, Gandhi Road, Sriperumbudur - 602105",
         "district": "Kancheepuram",
+        "district_ta": "காஞ்சிபுரம்",
         "reg_district": "Chengalpattu",
+        "reg_district_ta": "செங்கல்பட்டு",
         "taluk": "Sriperumbudur",
+        "taluk_ta": "ஸ்ரீபெரும்புதூர்",
         "village": "Nemili",
+        "village_ta": "நெமிலி",
         "prior_title": "Ancestral Settlement Deed Doc No. 214/1968",
         "consideration": "72,500",
         "consideration_words": "Rupees Seventy-Two Thousand Five Hundred Only",
+        "survey_short": "Old S.No. 88/2",
         "survey_label": "Old Survey No. 88/2 (Pre-Resurvey)",
+        "survey_label_bi": "பழைய சர்வே எண் / Old Survey No. 88/2 (மறு அளவைக்கு முந்தையது)",
         "classification": "Ryotwari Punja (Dry Land)",
+        "classification_bi": "ரயத்வாரி புஞ்சை நிலம் / Ryotwari Punja (Dry Land)",
         "extent_acres": 0.85,
         "extent_hectares": 0.345,
         "prior_patta": "Old Patta No. 193",
+        "prior_patta_bi": "பழைய பட்டா எண் / Old Patta No. 193",
         "boundaries": {
-            "north": "Old Survey No. 88/1 (Patta Land belonging to Muthusamy)",
-            "south": "Old Survey No. 88/3 (Panchayat Road)",
-            "east": "Old Survey No. 89/1 (Land of K. Selvam)",
-            "west": "Old Survey No. 87/4 (Dry Land of R. Ganesan)",
+            "north": "வடக்கு / North: பழைய ச.எண் 88/1 (Old Survey No. 88/1 — Muthusamy நிலம்)",
+            "south": "தெற்கு / South: பழைய ச.எண் 88/3 (Old Survey No. 88/3 — ஊராட்சி சாலை / Road)",
+            "east": "கிழக்கு / East: பழைய ச.எண் 89/1 (Old Survey No. 89/1 — K. Selvam நிலம்)",
+            "west": "மேற்கு / West: பழைய ச.எண் 87/4 (Old Survey No. 87/4 — R. Ganesan நிலம்)",
         },
         "witness_1": "N. Kuppusamy, Nemili Village",
         "witness_2": "S. Mani, Sriperumbudur",
@@ -1720,78 +2188,88 @@ def generate_bundle_b() -> None:
 
     build_patta_chitta_pdf(bdir / "02_current_patta_resurvey_2025.pdf", {
         "district": "Kancheepuram",
+        "district_ta": "காஞ்சிபுரம்",
         "taluk": "Sriperumbudur",
+        "taluk_ta": "ஸ்ரீபெரும்புதூர்",
         "village": "Nemili",
+        "village_ta": "நெமிலி",
         "patta_no": "1192",
+        "survey_subdiv_display": "119/4A (மறு அளவை / Post-Resurvey UDR; பழைய எண் இணைப்பு இல்லை)",
         "issue_date": "02-12-2025",
         "ref_no": "TN-PAT-2025-1192-1194A",
-        "survey_type": "Post-Resurvey (UDR / Natham-Resurvey)",
-        "mutation_status": "MUTATED (Current Owner Listed; Old Survey Cross-Ref Omitted)",
+        "mutation_status": "பட்டா மாற்றம் செய்யப்பட்டது / MUTATED (Old Survey Ref Omitted)",
         "pattadars": [
-            ["1", "R. Balasubramanian", "Ramalingam", "Sole Pattadar (No old-to-new survey correlation annexure attached)"],
+            ["1", "ஆர். பாலசுப்பிரமணியன் / R. Balasubramanian", "இராமலிங்கம் / Ramalingam", "Sole Pattadar (பழைய-புதிய சர்வே ஒப்புமைச் சான்று இணைக்கப்படவில்லை)"],
         ],
         "land_rows": [
-            ["119", "4A (Old Ref: Not Recorded)", "Punja (Dry)", "0.34.5", "0.85", "Rs. 3.10"],
+            ["119", "4A (Old Ref: Not Recorded)", "புஞ்சை / Punja (Dry)", "0.34.5 ஹெக்டேர்", "0.85 ஏக்கர்", "Rs. 3.10"],
         ],
         "notes": (
-            "Note: Resurvey No. 119/4A printed without Old Survey No. correlation certificate. "
-            "Verify Taluk A-Register correlation from pre-resurvey Old S.No. 88/2 prior to mortgage."
+            "குறிப்பு / Note: மறு அளவை எண் (Resurvey No.) 119/4A பழைய சர்வே எண் ஒப்புமைச் சான்று இல்லாமல் உள்ளது. "
+            "அடமானத்திற்கு முன் பழைய ச.எண் 88/2 (Old S.No. 88/2) உடன் A-Register தொடர்பு சரிபார்க்கவும்."
         ),
         "skew": -0.70,
     })
 
     build_fmb_sketch_png(bdir / "03_fmb_boundary_conflict_sketch.png", {
-        "title": "RESURVEY NO. 119/4A (NEMILI VILLAGE)",
+        "title_bi": "புலப்படச் சுவடி (FMB SKETCH) — மறு அளவை எண். 119/4A (நெமிலி கிராமம்)",
         "district": "Kancheepuram",
+        "district_ta": "காஞ்சிபுரம்",
         "taluk": "Sriperumbudur",
+        "taluk_ta": "ஸ்ரீபெரும்புதூர்",
         "village": "Nemili",
+        "village_ta": "நெமிலி",
         "poly_pts": [(2.4, 2.4), (7.9, 2.4), (8.1, 6.9), (2.3, 6.8)],
         "g_line": ((2.4, 2.4), (8.1, 6.9)),
         "offsets": [(2.3, 6.8, 5.2, 4.6), (7.9, 2.4, 5.3, 4.6)],
         "edge_labels": [
-            (5.2, 7.18, "N: 68.0 m (340 Links)", 1),
-            (5.15, 2.05, "S: 68.5 m", 0),
-            (8.35, 4.65, "E: 50.6 m", 88),
-            (2.0, 4.6, "W: 50.2 m", 91),
+            (5.2, 7.22, "வடக்கு (N): 68.0 m (340 Links)", 1),
+            (5.15, 2.02, "தெற்கு (S): 68.5 m", 0),
+            (8.42, 4.65, "கிழக்கு (E): 50.6 m", 88),
+            (1.92, 4.6, "மேற்கு (W): 50.2 m", 91),
         ],
         "center_pos": (5.2, 4.7),
-        "center_label": "Resurvey No. 119/4A\nArea: 0.34.5 Ha (0.85 Acres)\n(Pre-Resurvey Ref: Not Linked)",
+        "center_label": "மறு அளவை / Resurvey No. 119/4A\nபரப்பளவு: 0.34.5 ஹெக்டேர் (0.85 ஏக்கர் / Acres)\n(பழைய எண் 88/2 இணைப்பு இல்லை / Not Linked)",
         "neighbors": [
-            (5.2, 8.35, "NORTH: S.No. 120/2 (Poramboke Canal)", False),
-            (5.15, 1.15, "SOUTH: S.No. 119/4B (Panchayat Road)", False),
-            (9.2, 4.7, "EAST\n119/5", False),
-            (1.1, 4.6, "WEST\n118/3", False),
+            (5.2, 8.42, "வடக்கு / NORTH: ச.எண் 120/2 (பொறம்போக்கு கால்வாய் / Poramboke Canal)", False),
+            (5.15, 1.08, "தெற்கு / SOUTH: ச.எண் 119/4B (ஊராட்சி சாலை / Road)", False),
+            (9.32, 4.7, "கிழக்கு / EAST\n119/5", False),
+            (1.02, 4.6, "மேற்கு / WEST\n118/3", False),
         ],
-        "surveyor_hand_note": "340x252 links = 0.34.5 Ha. North abuts 120/2 Canal.",
+        "surveyor_hand_note": "340x252 links = 0.34.5 Ha (0.85 Ac). வடக்கு எல்லை 120/2 கால்வாய்.",
     })
 
     build_ec_pdf(bdir / "04_subregistrar_ec_1988_2026.pdf", {
         "sro": "SRO Sriperumbudur",
+        "sro_ta": "ஸ்ரீபெரும்புதூர்",
         "cert_no": "EC/SRP/2026/001874",
         "issue_date": "11-04-2026",
         "period": "01-01-1988 to 31-03-2026",
         "district": "Kancheepuram",
+        "district_ta": "காஞ்சிபுரம்",
         "taluk": "Sriperumbudur",
+        "taluk_ta": "ஸ்ரீபெரும்புதூர்",
         "village": "Nemili",
+        "village_ta": "நெமிலி",
         "survey_no": "Old S.No. 88/2 / Resurvey No. 119/4A",
-        "extent": "0.85 Acres",
+        "extent": "0.85 ஏக்கர் / Acres",
         "applicant": "R. Balasubramanian",
         "entries": [
             {
                 "doc_no": "Doc 742/1989",
                 "reg_date": "09-05-1989",
-                "nature": "Sale",
+                "nature": "கிரயம் / Sale",
                 "executant": "1. P. Thirumalai",
                 "claimant": "1. R. Balasubramanian",
                 "vol_page": "Bk1 V894/51",
                 "value": "Rs. 72,500",
-                "survey_extent": "Old S.No. 88/2 | 0.85 Acres",
-                "remarks": "No subsequent mortgages or liens",
+                "survey_extent": "பழைய ச.எண் 88/2 | 0.85 Acres",
+                "remarks": "வில்லங்கம் இல்லை / No subsequent liens",
             }
         ],
         "summary_note": (
-            "Search reveals 1 entry (1989 Sale Deed) and ZERO active mortgages, attachments, or adverse claims. "
-            "Note: Registration record indexes Old Survey No. 88/2; no resurvey correlation document is registered."
+            "தேடலில் 1 பதிவு (1989 கிரயப் பத்திரம்) மட்டுமே உள்ளது; நிலுவை அடமானம் எதுவும் இல்லை. "
+            "குறிப்பு: பதிவுத் துறை ஆவணத்தில் பழைய சர்வே எண் 88/2 மட்டுமே உள்ளது; மறு அளவை ஒப்புமை பதிவு இல்லை."
         ),
         "skew": 0.55,
     })
@@ -1800,6 +2278,7 @@ def generate_bundle_b() -> None:
         "bundle_id": "bundle_b_boundary_drift",
         "case_name": "Resurvey & FMB Boundary Conflict Case",
         "case_type": "BOUNDARY_DRIFT",
+        "language_detected": ["ta", "en"],
         "jurisdiction": {
             "state": "Tamil Nadu",
             "district": "Kancheepuram",
@@ -1900,6 +2379,7 @@ def generate_bundle_c() -> None:
         "year": 2018,
         "stamp_value": "500",
         "stamp_words": "FIVE HUNDRED RUPEES",
+        "stamp_words_ta": "ஐந்நூறு ரூபாய்",
         "stamp_serial": "EC 904512",
         "treasury": "Poonamallee Sub-Treasury",
         "stamp_date": "18-09-2018",
@@ -1909,6 +2389,7 @@ def generate_bundle_c() -> None:
         "doc_no": "4210/2018",
         "fee_receipt": "PNM/18/14592",
         "sro": "SRO Poonamallee",
+        "sro_ta": "சார்பதிவாளர் அலுவலகம், பூந்தமல்லி",
         "reg_date": "19-09-2018",
         "reg_date_words": "Nineteenth day of September, Two Thousand and Eighteen",
         "vendor_name": "G. Narayanan",
@@ -1918,22 +2399,30 @@ def generate_bundle_c() -> None:
         "vendee_relation": "W/o V. Karthikeyan, aged 38 years",
         "vendee_address": "74, Anna Nagar West Extension, Chennai - 600101",
         "district": "Thiruvallur",
+        "district_ta": "திருவள்ளூர்",
         "reg_district": "Chennai South",
+        "reg_district_ta": "தென் சென்னை",
         "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
         "village": "Kattupakkam",
+        "village_ta": "காட்டுப்பாக்கம்",
         "prior_title": "Registered Sale Deed Doc No. 1120/2003 at SRO Poonamallee",
         "consideration": "48,50,000",
         "consideration_words": "Rupees Forty-Eight Lakhs Fifty Thousand Only",
+        "survey_short": "205/1A2",
         "survey_label": "Survey No. 205/1A2",
+        "survey_label_bi": "சர்வே எண் / Survey No. 205/1A2",
         "classification": "Ryotwari Dry (Converted Approved Plot / Punja)",
+        "classification_bi": "ரயத்வாரி புஞ்சை / அங்கீகரிக்கப்பட்ட மனை (Ryotwari Dry / Punja)",
         "extent_acres": 2.10,
         "extent_hectares": 0.850,
         "prior_patta": "Patta No. 1680 (Vendor's Patta)",
+        "prior_patta_bi": "பட்டா எண் / Patta No. 1680 (விற்பனையாளர் பட்டா)",
         "boundaries": {
-            "north": "Survey No. 205/1A1 (Land of M. Rajendran)",
-            "south": "Survey No. 205/1B (30-Feet Panchayat Road)",
-            "east": "Survey No. 206/3 (Land of K. Vasudevan)",
-            "west": "Survey No. 204/8 (Agricultural Land of T. Devi)",
+            "north": "வடக்கு / North: சர்வே எண் 205/1A1 (Survey No. 205/1A1 — M. Rajendran நிலம்)",
+            "south": "தெற்கு / South: சர்வே எண் 205/1B (Survey No. 205/1B — 30 அடி ஊராட்சி சாலை / Road)",
+            "east": "கிழக்கு / East: சர்வே எண் 206/3 (Survey No. 206/3 — K. Vasudevan நிலம்)",
+            "west": "மேற்கு / West: சர்வே எண் 204/8 (Survey No. 204/8 — T. Devi நிலம்)",
         },
         "witness_1": "V. Karthikeyan, Anna Nagar West, Chennai",
         "witness_2": "M. Senthil, Poonamallee",
@@ -1945,83 +2434,97 @@ def generate_bundle_c() -> None:
 
     build_patta_chitta_pdf(bdir / "02_mutated_patta_2025.pdf", {
         "district": "Thiruvallur",
+        "district_ta": "திருவள்ளூர்",
         "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
         "village": "Kattupakkam",
+        "village_ta": "காட்டுப்பாக்கம்",
         "patta_no": "2407",
+        "survey_subdiv_display": "205/1A2 (கணினிமயமாக்கப்பட்ட ரயத்வாரி பட்டா / Computerized)",
         "issue_date": "14-12-2025",
         "ref_no": "TN-PAT-2025-2407-2051A2",
-        "survey_type": "Computerized Ryotwari Patta",
-        "mutation_status": "FULLY MUTATED (Matches Registered Doc No. 4210/2018)",
+        "mutation_status": "முழுமையாக மாற்றப்பட்டது / FULLY MUTATED (Doc 4210/2018)",
         "pattadars": [
-            ["1", "S. Anitha", "V. Karthikeyan (Spouse)", "Mutated vide TK8A/412/2018-19 per Doc 4210/2018"],
+            ["1", "எஸ். அனிதா / S. Anitha", "வி. கார்த்திகேயன் / V. Karthikeyan (கணவர் / Spouse)", "பட்டா மாற்றம் (TK8A/412/2018-19 per Doc 4210/2018)"],
         ],
         "land_rows": [
-            ["205", "1A2", "Punja (Dry)", "0.85.0", "2.10", "Rs. 6.40"],
+            ["205", "1A2", "புஞ்சை / Punja (Dry)", "0.85.0 ஹெக்டேர்", "2.10 ஏக்கர்", "Rs. 6.40"],
         ],
-        "notes": "Verified clean record: Pattadar name, Survey No. 205/1A2, and Extent (2.10 Acres / 0.85.0 Ha) fully match Sale Deed Doc 4210/2018.",
+        "notes": (
+            "சரிபார்க்கப்பட்ட தெளிவான ஆவணம் / Verified clean record: பட்டாதாரர் பெயர், சர்வே எண் 205/1A2, "
+            "மற்றும் பரப்பளவு 0.85.0 ஹெக்டேர் (2.10 ஏக்கர் / Acres) கிரயப் பத்திரம் 4210/2018 உடன் முழுமையாகப் பொருந்துகிறது."
+        ),
         "skew": 0.50,
     })
 
     build_ec_pdf(bdir / "03_subregistrar_ec_2015_2026.pdf", {
         "sro": "SRO Poonamallee",
+        "sro_ta": "பூந்தமல்லி",
         "cert_no": "EC/PNM/2026/007931",
         "issue_date": "12-04-2026",
         "period": "01-01-2015 to 31-03-2026",
         "district": "Thiruvallur",
+        "district_ta": "திருவள்ளூர்",
         "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
         "village": "Kattupakkam",
+        "village_ta": "காட்டுப்பாக்கம்",
         "survey_no": "205/1A2",
-        "extent": "2.10 Acres (0.85.0 Hectares)",
+        "extent": "2.10 ஏக்கர் / Acres (0.85.0 ஹெக்டேர் / Ha)",
         "applicant": "S. Anitha",
         "entries": [
             {
                 "doc_no": "Doc 4210/2018",
                 "reg_date": "19-09-2018",
-                "nature": "Sale",
+                "nature": "கிரயம் / Sale",
                 "executant": "1. G. Narayanan",
                 "claimant": "1. S. Anitha",
                 "vol_page": "Bk1 V4102/210",
                 "value": "Rs. 48,50,000",
-                "survey_extent": "S.No. 205/1A2 | 2.10 Acres",
-                "remarks": "Clear Conveyance - Nil Subsequent Encumbrances",
+                "survey_extent": "சர்வே 205/1A2 | 2.10 Acres",
+                "remarks": "தெளிவான உரிமை / Clear Conveyance - Nil Encumbrances",
             }
         ],
         "summary_note": (
-            "Search for Survey No. 205/1A2 (01-01-2015 to 31-03-2026) shows absolute conveyance to S. Anitha "
-            "with NIL mortgages, NIL attachments, and NIL adverse claims."
+            "சர்வே எண் 205/1A2 (01-01-2015 முதல் 31-03-2026 வரை) தேடலில் S. Anitha பெயரில் முழு உரிமைப் பதிவு உள்ளது; "
+            "அடமானம், பற்று ஆணை, அல்லது பிற வில்லங்கம் எதுவும் இல்லை (NIL encumbrances)."
         ),
         "skew": -0.50,
     })
 
     build_fmb_sketch_png(bdir / "04_fmb_aligned_sketch.png", {
-        "title": "SURVEY NO. 205/1A2 (KATTUPAKKAM VILLAGE) — CLEAN ALIGNMENT",
+        "title_bi": "புலப்படச் சுவடி (FMB SKETCH) — சர்வே எண். 205/1A2 (காட்டுப்பாக்கம் கிராமம்)",
         "district": "Thiruvallur",
+        "district_ta": "திருவள்ளூர்",
         "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
         "village": "Kattupakkam",
+        "village_ta": "காட்டுப்பாக்கம்",
         "poly_pts": [(2.2, 2.3), (8.2, 2.3), (8.2, 7.1), (2.2, 7.1)],
         "g_line": ((2.2, 2.3), (8.2, 7.1)),
         "offsets": [(2.2, 7.1, 5.2, 4.7), (8.2, 2.3, 5.2, 4.7)],
         "edge_labels": [
-            (5.2, 7.38, "N: 106.2 m (531 Links)", 0),
-            (5.2, 2.02, "S: 106.2 m (531 Links)", 0),
-            (8.5, 4.7, "E: 80.0 m", 90),
-            (1.9, 4.7, "W: 80.0 m", 90),
+            (5.2, 7.42, "வடக்கு (N): 106.2 m (531 Links)", 0),
+            (5.2, 1.98, "தெற்கு (S): 106.2 m (531 Links)", 0),
+            (8.56, 4.7, "கிழக்கு (E): 80.0 m", 90),
+            (1.84, 4.7, "மேற்கு (W): 80.0 m", 90),
         ],
         "center_pos": (5.2, 4.7),
-        "center_label": "S.No. 205/1A2\nArea: 0.85.0 Ha (2.10 Acres)\n(All Boundaries Match Deed 4210/2018)",
+        "center_label": "சர்வே எண் / S.No. 205/1A2\nபரப்பளவு: 0.85.0 ஹெக்டேர் (2.10 ஏக்கர் / Acres)\n(அனைத்து எல்லைகளும் பத்திரம் 4210/2018 உடன் பொருந்துகிறது)",
         "neighbors": [
-            (5.2, 8.4, "NORTH: S.No. 205/1A1 (M. Rajendran)", False),
-            (5.2, 1.1, "SOUTH: S.No. 205/1B (30-ft Panchayat Road)", False),
-            (9.2, 4.7, "EAST\n206/3", False),
-            (1.0, 4.7, "WEST\n204/8", False),
+            (5.2, 8.45, "வடக்கு / NORTH: ச.எண் 205/1A1 (M. Rajendran)", False),
+            (5.2, 1.05, "தெற்கு / SOUTH: ச.எண் 205/1B (30 அடி சாலை / Road)", False),
+            (9.32, 4.7, "கிழக்கு / EAST\n206/3", False),
+            (0.98, 4.7, "மேற்கு / WEST\n204/8", False),
         ],
-        "surveyor_hand_note": "531x400 links = 0.85.0 Ha (2.10 Ac). Verified OK.",
+        "surveyor_hand_note": "531x400 links = 0.85.0 Ha (2.10 Ac). அளவை சரிபார்க்கப்பட்டது OK.",
     })
 
     gt_c = {
         "bundle_id": "bundle_c_clean_control",
         "case_name": "Clean Title Control Case — Fully Mutated & Unencumbered",
         "case_type": "CLEAN_CONTROL",
+        "language_detected": ["ta", "en"],
         "jurisdiction": {
             "state": "Tamil Nadu",
             "district": "Thiruvallur",
