@@ -151,8 +151,8 @@ class TamilFontEngine:
         asc = ft_face.size.ascender >> 6
         desc = -(ft_face.size.descender >> 6)
         adv_w = int(math.ceil(sum(p.x_advance for p in positions) / 64.0))
-        total_w = max(8, adv_w + pad_x * 2 + 6)
-        total_h = max(8, asc + desc + pad_y * 2 + 4)
+        total_w = max(8, adv_w + pad_x * 2 + 8)
+        total_h = max(8, asc + desc + pad_y * 2 + 10)
         canvas_arr = np.zeros((total_h, total_w, 4), dtype=np.uint8)
 
         pen_x = float(pad_x)
@@ -452,28 +452,35 @@ def apply_scan_degradation(
         arr = np.array(img.convert("RGB"), dtype=np.float32)
         h, w, _ = arr.shape
 
-        # Lift dark toner slightly and reduce contrast like a worn 1980s photocopy
-        arr = arr * 0.84 + 34.0
+        # Lift dark toner and reduce contrast like a worn 1980s photocopy
+        arr = arr * 0.78 + 44.0
         # Heavier yellowing
-        arr[:, :, 0] += 4.0
-        arr[:, :, 2] -= 13.0
+        arr[:, :, 0] += 5.0
+        arr[:, :, 2] -= 15.0
 
-        # Faint horizontal copier toner streaks & banding
-        row_band = (np.sin(np.linspace(0, 22 * math.pi, h)) * 3.8 + RNG.normal(0.0, 2.4, size=h)).astype(np.float32)
+        # Stronger faint horizontal copier toner streaks & banding
+        row_band = (np.sin(np.linspace(0, 34 * math.pi, h)) * 6.2 + RNG.normal(0.0, 3.6, size=h)).astype(np.float32)
         arr += row_band[:, None, None]
-        # Occasional faint vertical drum streak
-        for sx in (int(w * 0.28), int(w * 0.77)):
-            arr[:, sx - 2:sx + 2, :] -= 7.5
+        # Uneven dark photocopy edge strip along left & top scanner cover margin
+        for edge_x in range(44):
+            strip_drop = 38.0 * ((44 - edge_x) / 44.0) ** 1.5 + float(RNG.uniform(-4.0, 4.0))
+            arr[:, edge_x, :] -= max(0.0, strip_drop)
+        for edge_y in range(28):
+            top_drop = 26.0 * ((28 - edge_y) / 28.0) ** 1.6
+            arr[edge_y, :, :] -= max(0.0, top_drop)
+        # Faint vertical copier drum streaks
+        for sx in (int(w * 0.24), int(w * 0.77)):
+            arr[:, sx - 3:sx + 3, :] -= 10.5
 
         # Patchy washed-out light regions
-        sm_h, sm_w = max(8, h // 40), max(8, w // 40)
-        wash = RNG.uniform(-10.0, 14.0, size=(sm_h, sm_w)).astype(np.float32)
+        sm_h, sm_w = max(8, h // 36), max(8, w // 36)
+        wash = RNG.uniform(-12.0, 18.0, size=(sm_h, sm_w)).astype(np.float32)
         wash_img = Image.fromarray(np.clip(128 + wash * 4.0, 0, 255).astype(np.uint8), mode="L")
         wash_full = (np.array(wash_img.resize((w, h), resample=Image.BICUBIC), dtype=np.float32) - 128.0) / 4.0
         arr += wash_full[:, :, None]
 
         # Sensor noise
-        arr += RNG.normal(0.0, 4.8, size=(h, w))[:, :, None]
+        arr += RNG.normal(0.0, 5.4, size=(h, w))[:, :, None]
 
         out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
         # Faint dog-ear / corner tear in top-right
@@ -481,7 +488,7 @@ def apply_scan_degradation(
         d.polygon([(w - 72, 0), (w, 0), (w, 72)], fill=(196, 186, 162))
         d.line((w - 72, 0, w, 72), fill=(128, 118, 98), width=2)
 
-        out = out.filter(ImageFilter.GaussianBlur(radius=0.45))
+        out = out.filter(ImageFilter.GaussianBlur(radius=0.52))
         ang = float(RNG.choice([-1.0, 1.0]) * RNG.uniform(1.8, 2.4)) if angle_deg is None else float(angle_deg)
         return out.rotate(ang, resample=Image.BICUBIC, fillcolor=(paper_rgb[0] - 12, paper_rgb[1] - 14, paper_rgb[2] - 20))
 
@@ -2199,12 +2206,6 @@ def build_stacked_koorchit_and_sale_memo_png(out_png: Path, cfg: Dict) -> None:
         )
         bot_slip = draw_thumbprint_smudge(bot_slip, 290 + idx * 520, by + 90, seed=90 + idx)
 
-    bot_slip = draw_rect_stamp(
-        bot_slip, 820, 610, 385, 76,
-        ["UNREGISTERED PRIVATE MEMO", "NO SRO STAMP / NO REG. FEE"],
-        ink_rgba=(148, 28, 34, 175), font_size=14
-    )
-
     canvas_img.paste(top_slip, (40, 48))
     canvas_img.paste(bot_slip, (40, 1130))
 
@@ -2306,7 +2307,7 @@ def build_lawyer_notice_and_suit_pdf(out_pdf: Path, cfg: Dict) -> None:
     seller_rows = [[k, v] for k, v in cfg["proposed_sellers_rows"]]
     y = draw_table(p1, 105, y + 6, [340, 850], ["Party Role", "Declared Sellers / Instructions Only"], seller_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(228, 232, 238)) + 34
 
-    p1 = draw_rect_stamp(p1, 110, PAGE_H - 245, 420, 84, ["DRAFT LEGAL NOTICE", "INSTRUCTED BY V. MURUGAN ONLY", "VERIFY LEGAL HEIRS"], ink_rgba=(32, 52, 138, 180), font_size=14)
+    p1 = draw_rect_stamp(p1, 110, PAGE_H - 245, 420, 84, ["DRAFT LEGAL NOTICE", "INSTRUCTED BY V. MURUGAN", "SUBJECT TO CLIENT RECORDS"], ink_rgba=(32, 52, 138, 180), font_size=14)
     p1, _ = draw_realistic_handwriting(p1, 900, PAGE_H - 240, f"Sd/- {cfg['advocate_short']}", font_size=23, ink_rgb=(20, 42, 130), max_width=380, seed_offset=1120)
     p1 = apply_scan_degradation(p1, mode="clean_scan", angle_deg=-0.25, paper_rgb=p1_bg)
 
@@ -2547,31 +2548,32 @@ def generate_bundle_a() -> None:
         "surveyor_hand_note": "அளவை சரிபார்ப்பு: 421x322 links = 0.53.8 Ha (1.33 Ac). Sub-div unapproved.",
     })
 
-    # 6. Unregistered Family Koorchit (2012) - phone-photo look, 3 resident heirs only
+    # 6. Family Koorchit (2012) - phone-photo look, 3 resident heirs only, zero spoilers
     build_koorchit_notebook_png(bdir / "06_unregistered_koorchit_2012.png", {
-        "title": "குடும்ப கூறுசீட்டு / INFORMAL FAMILY ARRANGEMENT (KOORCHIT)",
-        "underline_title": "INFORMAL FAMILY ARRANGEMENT",
+        "title": "குடும்ப கூறுசீட்டு / FAMILY ARRANGEMENT NOTE (KOORCHIT)",
+        "underline_title": "FAMILY ARRANGEMENT NOTE",
         "date_line": "தேதி / Date: 19-08-2012  |  கிராமம் / Village: மாடம்பாக்கம் (Madambakkam)",
         "paragraphs": [
             "நாங்கள் மூன்று பேரும் (S. Raghavan, S. Prakash, S. Kavitha) நமது தந்தை காலஞ்சென்ற கே. சுப்பிரமணியன் "
             "பெயரில் உள்ள சர்வே எண் 142/3B (1.40 ஏக்கர் / Acres) நிலத்தை கீழ்க்கண்டவாறு வாய்மொழியாகப் பிரித்துக் கொள்கிறோம்:",
-            "This informal family arrangement (unregistered) records the understanding among the 3 resident heirs only. "
-            "No stamp paper or SRO registration was executed.",
+            "எங்கள் குடும்ப நிலத்தை மேலே கண்டவாறு மூன்று பாகங்களாகப் பிரித்து அவரவர் அனுபவத்தில் வைத்துக் கொள்வது என "
+            "சம்மதித்து எழுதிக் கொண்ட குடும்ப ஏற்பாடு. / Family arrangement signed among the undersigned family members "
+            "regarding possession and cultivation of the three shares.",
         ],
-        "underlines": ["1.40 ஏக்கர்", "வாய்மொழியாகப்", "unregistered"],
+        "underlines": ["1.40 ஏக்கர்", "வாய்மொழியாகப்"],
         "share_lines": [
             "1. S. Raghavan (மூத்த மகன் / Eldest Son) — 50 சென்ட் (0.50 Acres) [North portion]",
             "2. S. Prakash (இளைய மகன் / Younger Son) — 50 சென்ட் (0.50 Acres) [Middle portion]",
             "3. S. Kavitha (மகள் / Daughter) — 40 சென்ட் (0.40 Acres) [South portion]",
         ],
         "share_underlines": ["50 சென்ட்", "40 சென்ட்"],
-        "sign_heading": "பங்குதாரர்கள் கையொப்பம் & பெருவிரல் ரேகை / Participating Heirs Only (Total 3):",
+        "sign_heading": "பங்குதாரர்கள் கையொப்பம் & பெருவிரல் ரேகை / Signed by Family Members:",
         "signatories": [
             "1. Sd/- S. Raghavan (S/o K. Subramaniyan)",
             "2. Sd/- S. Prakash (S/o K. Subramaniyan)",
             "3. Sd/- S. Kavitha (D/o K. Subramaniyan)",
         ],
-        "witness_line": "சாட்சி / Witness: Sd/- K. Subbaiah (Village Elder, Madambakkam)  [பதிவு செய்யப்படாதது / Unregistered]",
+        "witness_line": "சாட்சி / Witness: Sd/- K. Subbaiah (Village Elder, Madambakkam)",
     })
 
     # 7. Lawyer Preliminary Scrutiny Note (2025) - partial lawyer silo piece, zero spoilers
@@ -3446,7 +3448,7 @@ def generate_bundle_d() -> None:
                 "vol_page": "Bk4 V318/44",
                 "value": "N/A (GPA)",
                 "survey_extent": "Resurvey 108/3A | 2.14 Acres",
-                "remarks": "Executed by 2 sons only - NOT CANCELLED IN EC",
+                "remarks": "ACTIVE - ரத்து பதிவு இல்லை (NO REVOCATION REGISTERED)",
             },
         ],
         "summary_note": (
@@ -3496,26 +3498,24 @@ def generate_bundle_d() -> None:
         "degradation_mode": "aged_fold",
     })
 
-    # 6. Stacked Phone-Photo Scan: 2010 Unregistered Koorchit + 2017 Unregistered Sale Memo to R. Karthikeyan
+    # 6. Stacked Phone-Photo Scan: 2010 Family Koorchit + 2017 Private Sale Memo to R. Karthikeyan (zero spoilers)
     build_stacked_koorchit_and_sale_memo_png(bdir / "06_unregistered_chain_koorchit_and_sale_memo.png", {
-        "top_title": "1. குடும்ப கூறுசீட்டு / UNREGISTERED KOORCHIT (2010)",
-        "top_underline": "UNREGISTERED KOORCHIT",
+        "top_title": "1. குடும்ப கூறுசீட்டு / FAMILY ARRANGEMENT NOTE (2010)",
+        "top_underline": "FAMILY ARRANGEMENT NOTE",
         "top_lines": [
             "தேதி / Date: 14-04-2010  |  கிராமம்: குத்தம்பாக்கம் (Kuthambakkam)  |  சர்வே எண்: 108/3A",
             "காலஞ்சென்ற பி. வேலாயுதம் மகன்கள் வி. முருகன் மற்றும் வி. குமார் ஆகிய இருவரும் குடும்ப நிலம் 2.14 ஏக்கரை",
-            "சம பாகமாக (தலா 1.07 ஏக்கர்) வாய்மொழியாகப் பிரித்து அனுபவிப்பது என எழுதிக் கொண்ட குறிப்பு.",
-            "(Note: Signed by 2 brothers only; no stamp duty, no registration, other heirs not mentioned.)",
+            "சம பாகமாக (தலா 1.07 ஏக்கர்) பிரித்து அனுபவிப்பது என குடும்பத்திற்குள் எழுதிக் கொண்ட குறிப்பு.",
         ],
-        "top_underlines": ["1.07 ஏக்கர்", "2 brothers only"],
+        "top_underlines": ["1.07 ஏக்கர்"],
         "top_sigs": ["1. Sd/- V. Murugan (Eldest Son)", "2. Sd/- V. Kumar (Younger Son)"],
-        "bot_title": "2. தனியார் விற்பனை ஒப்பந்தம் மற்றும் ரசீது / PRIVATE SALE MEMO (2017)",
-        "bot_sub": "UNREGISTERED HAND-TO-HAND SALE AGREEMENT — RS. 9,00,000/- CASH RECEIPT",
+        "bot_title": "2. தனியார் விற்பனை ஒப்பந்தம் மற்றும் ரசீது / PRIVATE SALE AGREEMENT & RECEIPT",
+        "bot_sub": "DATED 22-06-2017 — RS. 9,00,000/- CASH RECEIPT (KUTHAMBAKKAM)",
         "bot_lines": [
             "தேதி / Date: 22-06-2017  |  இடம்: குத்தம்பாக்கம் (Kuthambakkam), சர்வே எண் 108/3A (வடகிழக்கு மூலை / NE Corner)",
             "விற்பனையாளர் (Seller): வி. முருகன் (V. Murugan)  |  வாங்குபவர் (Buyer): ஆர். கார்த்திகேயன் (R. Karthikeyan)",
             "மேற்படி நிலத்தில் வடகிழக்கு பகுதி 0.45 ஏக்கர் (45 சென்ட்) நிலத்தை ரூ. 9,00,000/- ரொக்கம் பெற்றுக் கொண்டு",
-            "கைமாற்றி ஒப்படைக்கப்பட்டது. எல்லைகள்: வடக்கு — கால்வாய் (Canal), கிழக்கு — சாலை (Road).",
-            "(Unregistered private cash receipt; no SRO registration and no co-heir consent attached.)",
+            "விற்பனை ஒப்பந்தப்படி அனுபவம் ஒப்படைக்கப்பட்டது. எல்லைகள்: வடக்கு — கால்வாய் (Canal), கிழக்கு — சாலை (Road).",
         ],
         "bot_underlines": ["0.45 ஏக்கர்", "ரூ. 9,00,000/-", "Canal", "Road"],
         "bot_sigs": ["Seller: Sd/- V. Murugan", "Buyer: Sd/- R. Karthikeyan"],
@@ -3544,7 +3544,7 @@ def generate_bundle_d() -> None:
         "notice_paragraphs": [
             "WHEREAS you borrowed a hand-loan of Rs. 6,50,000/- (Rupees Six Lakhs Fifty Thousand Only) on 15-11-2024 "
             "at an agreed interest rate of 3% per month (36% per annum), and deposited physical custody of the 1983 Sale Deed "
-            "(Doc No. 742/1983) because formal banks declined loan sanction against your unpartitioned ancestral title;",
+            "(Doc No. 742/1983) because formal banks declined your agricultural loan application;",
             "AND WHEREAS principal plus overdue interest has remained unpaid for 14 months despite repeated personal reminders. "
             "Take notice that unless Rs. 6,50,000/- principal together with 36% p.a. accrued interest is settled within 15 days, "
             "we shall initiate immediate recovery and possession enforcement against your claimed agricultural holding.",
@@ -3552,7 +3552,7 @@ def generate_bundle_d() -> None:
         "loan_summary_rows": [
             ["Principal Borrowed (15-11-2024)", "Rs. 6,50,000/-"],
             ["Contracted Private Interest Rate", "3% per month (36% p.a.) — Overdue"],
-            ["Security Held in Private Custody", "Original/Copy Custody of Sale Deed Doc 742/1983 (Unregistered Pledge)"],
+            ["Security Held in Private Custody", "Custody of Sale Deed Doc No. 742/1983 (Private Hand-Loan Security)"],
         ],
         "lender_short": "K. Thirumalai Finance",
         "deed_custody_ref": "DOC 742/1983",
@@ -3574,7 +3574,7 @@ def generate_bundle_d() -> None:
         "proposed_sellers_rows": [
             ["Proposed Seller 1", "V. Murugan, S/o Late P. Velayutham (Kuthambakkam)"],
             ["Proposed Seller 2", "V. Kumar, S/o Late P. Velayutham (Kuthambakkam)"],
-            ["Other Family Branches", "Not furnished by instructing client (no overseas/outstation consents attached)"],
+            ["Supporting Family Schedule", "As furnished by instructing client V. Murugan"],
         ],
         "advocate_short": "R. Natarajan, Adv.",
         "suit_court_title": "IN THE COURT OF THE SUBORDINATE JUDGE, POONAMALLEE",
@@ -3584,14 +3584,14 @@ def generate_bundle_d() -> None:
             ["Plaintiff / Rival Claimant", "R. Karthikeyan, S/o Rajendran"],
             ["Defendants", "1. V. Murugan, 2. V. Kumar, 3. Tahsildar Poonamallee"],
             ["Suit Schedule Property", "0.45 Acres (NE Portion) in Resurvey No. 108/3A, Kuthambakkam Village"],
-            ["Claim Basis", "Private Unregistered Sale Agreement / Cash Receipt dated 22-06-2017 (Rs. 9,00,000/-)"],
+            ["Claim Basis", "Sale Agreement & Cash Receipt dated 22-06-2017 (Rs. 9,00,000/-)"],
             ["Parallel Revenue Proceeding", "Patta Objection & Boundary Demarcation Stay — Na.Ka. 418/2025/A2"],
         ],
         "suit_paragraphs": [
             "1. Plaintiff R. Karthikeyan has instituted O.S. No. 184/2025 seeking declaration of possession and permanent injunction "
-            "over 0.45 Acres in the North-Eastern portion of Resurvey No. 108/3A based on the unregistered 2017 sale memo.",
+            "over 0.45 Acres in the North-Eastern portion of Resurvey No. 108/3A based on the private sale agreement dated 22-06-2017.",
             "2. Concurrently, Tahsildar Poonamallee (Ref: Na.Ka. 418/2025/A2) has kept Patta mutation and FMB sub-division in abeyance "
-            "due to competing claims, missing co-heirs, and the sub-judice boundary dispute. Final ownership and partition determination "
+            "due to competing claims, rival possession objections, and the sub-judice boundary dispute. Final ownership determination "
             "rests strictly with the Revenue Authorities and the Civil Court.",
         ],
         "tahsildar_ref": "Na.Ka. 418/2025/A2",

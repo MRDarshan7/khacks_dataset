@@ -9,7 +9,20 @@
     "source_file": { "type": "string" },
     "document_type": {
       "type": "string",
-      "enum": ["SALE_DEED", "PATTA_CHITTA", "VAO_ADANGAL", "ENCUMBRANCE_CERTIFICATE", "FMB_SKETCH", "LEGAL_HEIR_CERT"]
+      "enum": [
+        "SALE_DEED",
+        "PATTA_CHITTA",
+        "VAO_ADANGAL",
+        "ENCUMBRANCE_CERTIFICATE",
+        "FMB_SKETCH",
+        "LEGAL_HEIR_CERT",
+        "FAMILY_KOORCHIT",
+        "PRIVATE_SALE_MEMO",
+        "DEATH_CERTIFICATE",
+        "MONEYLENDER_NOTICE",
+        "LAWYER_NOTICE",
+        "CIVIL_SUIT_SUMMONS"
+      ]
     },
     "language_detected": { "type": "array", "items": { "type": "string" } },
     "extracted_fields": {
