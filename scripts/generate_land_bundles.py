@@ -1285,6 +1285,12 @@ def images_to_pdf(images: List[Image.Image], out_pdf: Path) -> bool:
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
     try:
         c = canvas.Canvas(str(out_pdf), pagesize=A4)
+        c.setTitle("")
+        c.setAuthor("")
+        c.setSubject("")
+        c.setKeywords("")
+        c.setCreator("")
+        c._doc.info.producer = ""
         pw, ph = A4
         for idx, im in enumerate(images):
             buf = io.BytesIO()
@@ -2427,9 +2433,9 @@ def generate_bundle_a() -> None:
         "survey_subdiv_display": "142/3B (ஊரக ரயத்வாரி அளவை / Rural Ryotwari)",
         "issue_date": "18-11-2025",
         "ref_no": "TN-PAT-2025-814-1423B",
-        "mutation_status": "மாற்றம் இல்லை / UNMUTATED (Standing in Original Pattadar Name)",
+        "mutation_status": "நடப்பில் உள்ள பதிவு / ACTIVE REGISTER ENTRY",
         "pattadars": [
-            ["1", "கே. சுப்பிரமணியன் / K. Subramaniyan", "கிருஷ்ணமூர்த்தி ஐயர் / Krishnamoorthy Iyer", "Original Pattadar (இறப்பு 12-03-2011; வாரிசு மாற்றம் இல்லை / No legal heir mutation)"],
+            ["1", "கே. சுப்பிரமணியன் / K. Subramaniyan", "கிருஷ்ணமூர்த்தி ஐயர் / Krishnamoorthy Iyer", "பட்டாதாரர் (Recorded Landholder)"],
         ],
         "land_rows": [
             ["142", "3B", "புஞ்சை / Punja (Dry)", "0.53.8 ஹெக்டேர்", "1.33 ஏக்கர்", "Rs. 140.00"],
@@ -2861,15 +2867,15 @@ def generate_bundle_b() -> None:
         "village": "Nemili",
         "village_ta": "நெமிலி",
         "patta_no": "1192",
-        "survey_subdiv_display": "119/4A (மறு அளவை / Post-Resurvey UDR; பழைய எண் இணைப்பு இல்லை)",
+        "survey_subdiv_display": "119/4A (மறு அளவை / Post-Resurvey UDR Register)",
         "issue_date": "02-12-2025",
         "ref_no": "TN-PAT-2025-1192-1194A",
-        "mutation_status": "பட்டா மாற்றம் செய்யப்பட்டது / MUTATED (Old Survey Ref Omitted)",
+        "mutation_status": "பட்டா மாற்றம் செய்யப்பட்டது / MUTATED (UDR Register)",
         "pattadars": [
-            ["1", "ஆர். பாலசுப்பிரமணியன் / R. Balasubramanian", "இராமலிங்கம் / Ramalingam", "Sole Pattadar (பழைய-புதிய சர்வே ஒப்புமைச் சான்று இணைக்கப்படவில்லை)"],
+            ["1", "ஆர். பாலசுப்பிரமணியன் / R. Balasubramanian", "இராமலிங்கம் / Ramalingam", "பட்டாதாரர் (Recorded Landholder)"],
         ],
         "land_rows": [
-            ["119", "4A (Old Ref: Not Recorded)", "புஞ்சை / Punja (Dry)", "0.34.5 ஹெக்டேர்", "0.85 ஏக்கர்", "Rs. 3.10"],
+            ["119", "4A", "புஞ்சை / Punja (Dry)", "0.34.5 ஹெக்டேர்", "0.85 ஏக்கர்", "Rs. 3.10"],
         ],
         "notes": (
             "குறிப்பு / Note: கணினிப் பட்டா (UDR) மறு அளவை எண் 119/4A அடிப்படையில் வழங்கப்பட்டுள்ளது. "
@@ -2897,7 +2903,7 @@ def generate_bundle_b() -> None:
             (1.92, 4.6, "மேற்கு (W): 50.2 m", 91),
         ],
         "center_pos": (5.2, 4.7),
-        "center_label": "மறு அளவை / Resurvey No. 119/4A\nபரப்பளவு: 0.34.5 ஹெக்டேர் (0.85 ஏக்கர் / Acres)\n(பழைய எண் இணைப்பு இல்லை / Pre-Resurvey Ref Not Linked)",
+        "center_label": "மறு அளவை / Resurvey No. 119/4A\nபரப்பளவு: 0.34.5 ஹெக்டேர் (0.85 ஏக்கர் / Acres)\n(மறு அளவை புலப்படம் / Post-Resurvey Field Map)",
         "neighbors": [
             (5.2, 8.42, "வடக்கு / NORTH: ச.எண் 120/2 (பொறம்போக்கு கால்வாய் / Poramboke Canal)", False),
             (5.15, 1.08, "தெற்கு / SOUTH: ச.எண் 119/4B (ஊராட்சி சாலை / Road)", False),
@@ -3112,7 +3118,7 @@ def generate_bundle_c() -> None:
         "survey_subdiv_display": "205/1A2 (கணினிமயமாக்கப்பட்ட ரயத்வாரி பட்டா / Computerized)",
         "issue_date": "14-12-2025",
         "ref_no": "TN-PAT-2025-2407-2051A2",
-        "mutation_status": "முழுமையாக மாற்றப்பட்டது / FULLY MUTATED (Doc 4210/2018)",
+        "mutation_status": "பட்டா மாற்றம் / MUTATED (TK8A/412/2018-19)",
         "pattadars": [
             ["1", "எஸ். அனிதா / S. Anitha", "வி. கார்த்திகேயன் / V. Karthikeyan (கணவர் / Spouse)", "பட்டா மாற்றம் (TK8A/412/2018-19 per Doc 4210/2018)"],
         ],
@@ -3153,7 +3159,7 @@ def generate_bundle_c() -> None:
                 "vol_page": "Bk1 V4102/210",
                 "value": "Rs. 48,50,000",
                 "survey_extent": "சர்வே 205/1A2 | 2.10 Acres",
-                "remarks": "தெளிவான உரிமை / Clear Conveyance - Nil Encumbrances",
+                "remarks": "பின் பதிவுகள் இல்லை / No Subsequent Encumbrances",
             }
         ],
         "summary_note": (
