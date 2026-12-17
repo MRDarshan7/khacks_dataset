@@ -360,9 +360,67 @@ def add_punch_holes_and_staple_rust(
     return out.convert("RGB")
 
 
-def apply_scan_effects(
+def draw_coffee_ring_stain(base: Image.Image, cx: int, cy: int, radius: int = 88) -> Image.Image:
+    """Draw a faint tea/coffee ring stain near an empty margin for phone-photo realism."""
+    out = base.convert("RGBA")
+    stain = Image.new("RGBA", out.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stain)
+    sd.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=(166, 126, 78, 22))
+    sd.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline=(138, 96, 52, 62), width=6)
+    sd.ellipse((cx - radius + 5, cy - radius + 4, cx + radius - 3, cy + radius - 6), outline=(152, 108, 62, 42), width=3)
+    stain = stain.filter(ImageFilter.GaussianBlur(radius=3.5))
+    out.alpha_composite(stain)
+    return out.convert("RGB")
+
+
+def draw_ink_blotch(base: Image.Image, cx: int, cy: int, radius: int = 34) -> Image.Image:
+    """Draw a subtle ink smudge/blotch near an empty survey sheet margin."""
+    out = base.convert("RGBA")
+    blot = Image.new("RGBA", out.size, (0, 0, 0, 0))
+    bd = ImageDraw.Draw(blot)
+    bd.ellipse((cx - radius, cy - int(radius * 0.7), cx + radius, cy + int(radius * 0.7)), fill=(34, 48, 98, 42))
+    bd.ellipse((cx - radius // 2, cy - radius // 2, cx + radius // 2, cy + radius // 2), fill=(26, 38, 86, 58))
+    blot = blot.filter(ImageFilter.GaussianBlur(radius=5.0))
+    out.alpha_composite(blot)
+    return out.convert("RGB")
+
+
+def create_ruled_notebook_paper(
+    width: int,
+    height: int,
+    base_rgb: Tuple[int, int, int] = (242, 236, 220),
+    line_step: int = 44,
+) -> Image.Image:
+    """Create aged blue-ruled notebook paper with double pink left margin."""
+    img = create_aged_paper(width, height, base_rgb=base_rgb, mottle_strength=8.5, fiber_strength=4.0)
+    d = ImageDraw.Draw(img)
+    for ry in range(110, height - 70, line_step):
+        d.line((55, ry, width - 55, ry), fill=(166, 192, 224), width=2)
+    d.line((122, 55, 122, height - 55), fill=(214, 134, 142), width=2)
+    d.line((129, 55, 129, height - 55), fill=(214, 134, 142), width=1)
+    return img
+
+
+def _apply_perspective_quad(img: Image.Image, fill_rgb: Tuple[int, int, int], strength: float = 20.0) -> Image.Image:
+    """Apply subtle camera keystone warp for phone-photo realism while keeping text legible."""
+    w, h = img.size
+    dx1, dy1 = float(RNG.uniform(4, strength)), float(RNG.uniform(4, strength * 0.8))
+    dx2, dy2 = float(RNG.uniform(4, strength)), float(RNG.uniform(4, strength * 0.8))
+    # Map output quad corners back to slightly inset/skewed source coords
+    coeffs_quad = (
+        -dx1, -dy1 * 0.5,
+        -dx2 * 0.4, h + dy2 * 0.6,
+        w + dx2, h + dy1 * 0.5,
+        w + dx1 * 0.5, -dy2,
+    )
+    warped = img.transform((w, h), Image.Transform.QUAD, coeffs_quad, resample=Image.Resampling.BICUBIC, fillcolor=fill_rgb)
+    return warped
+
+
+def apply_scan_degradation(
     img: Image.Image,
-    angle_deg: float = 0.75,
+    mode: str = "aged_fold",
+    angle_deg: Optional[float] = None,
     paper_rgb: Tuple[int, int, int] = (237, 229, 209),
     noise_std: float = 3.5,
     fold_horizontal: Tuple[float, ...] = (0.33, 0.67),
@@ -370,7 +428,88 @@ def apply_scan_effects(
     punch_holes: bool = False,
     staple_rust: bool = False,
 ) -> Image.Image:
-    """Apply fold creases, punch holes, scanner speckle, vignette, contrast, and skew."""
+    """
+    Apply physical scan/photo degradation modes:
+    - clean_scan: light grain, minimal skew
+    - aged_fold: aged tint, fold creases, punch holes/staple rust, 0.6-1.1 deg skew
+    - faded_photocopy: lower toner contrast, copier streaks, patchy washout, soft blur, corner dog-ear, 1.8-2.5 deg skew
+    - phone_photo_shadow: diagonal lamp/hand shadow, subtle perspective warp, compression noise
+    """
+    if mode == "clean_scan":
+        arr = np.array(img.convert("RGB"), dtype=np.float32)
+        arr += RNG.normal(0.0, 1.8, size=arr.shape[:2])[:, :, None]
+        out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        out = ImageEnhance.Contrast(out).enhance(1.03)
+        ang = 0.25 if angle_deg is None else float(angle_deg)
+        return out.rotate(ang, resample=Image.BICUBIC, fillcolor=(paper_rgb[0] - 4, paper_rgb[1] - 4, paper_rgb[2] - 4))
+
+    if mode == "faded_photocopy":
+        if fold_horizontal or fold_vertical:
+            img = add_fold_creases(img, horizontal_fracs=fold_horizontal, vertical_fracs=fold_vertical, intensity=19.0)
+        if punch_holes or staple_rust:
+            img = add_punch_holes_and_staple_rust(img, add_holes=punch_holes, add_staple_rust=staple_rust)
+
+        arr = np.array(img.convert("RGB"), dtype=np.float32)
+        h, w, _ = arr.shape
+
+        # Lift dark toner slightly and reduce contrast like a worn 1980s photocopy
+        arr = arr * 0.84 + 34.0
+        # Heavier yellowing
+        arr[:, :, 0] += 4.0
+        arr[:, :, 2] -= 13.0
+
+        # Faint horizontal copier toner streaks & banding
+        row_band = (np.sin(np.linspace(0, 22 * math.pi, h)) * 3.8 + RNG.normal(0.0, 2.4, size=h)).astype(np.float32)
+        arr += row_band[:, None, None]
+        # Occasional faint vertical drum streak
+        for sx in (int(w * 0.28), int(w * 0.77)):
+            arr[:, sx - 2:sx + 2, :] -= 7.5
+
+        # Patchy washed-out light regions
+        sm_h, sm_w = max(8, h // 40), max(8, w // 40)
+        wash = RNG.uniform(-10.0, 14.0, size=(sm_h, sm_w)).astype(np.float32)
+        wash_img = Image.fromarray(np.clip(128 + wash * 4.0, 0, 255).astype(np.uint8), mode="L")
+        wash_full = (np.array(wash_img.resize((w, h), resample=Image.BICUBIC), dtype=np.float32) - 128.0) / 4.0
+        arr += wash_full[:, :, None]
+
+        # Sensor noise
+        arr += RNG.normal(0.0, 4.8, size=(h, w))[:, :, None]
+
+        out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        # Faint dog-ear / corner tear in top-right
+        d = ImageDraw.Draw(out)
+        d.polygon([(w - 72, 0), (w, 0), (w, 72)], fill=(196, 186, 162))
+        d.line((w - 72, 0, w, 72), fill=(128, 118, 98), width=2)
+
+        out = out.filter(ImageFilter.GaussianBlur(radius=0.45))
+        ang = float(RNG.choice([-1.0, 1.0]) * RNG.uniform(1.8, 2.4)) if angle_deg is None else float(angle_deg)
+        return out.rotate(ang, resample=Image.BICUBIC, fillcolor=(paper_rgb[0] - 12, paper_rgb[1] - 14, paper_rgb[2] - 20))
+
+    if mode == "phone_photo_shadow":
+        if fold_horizontal or fold_vertical:
+            img = add_fold_creases(img, horizontal_fracs=fold_horizontal, vertical_fracs=fold_vertical, intensity=15.0)
+        arr = np.array(img.convert("RGB"), dtype=np.float32)
+        h, w, _ = arr.shape
+
+        # Diagonal uneven indoor phone/lamp shadow gradient (brighter top-left, shaded bottom-right)
+        yy, xx = np.mgrid[0:h, 0:w]
+        diag = (xx / float(w)) * 0.65 + (yy / float(h)) * 0.55
+        shadow = np.clip((diag - 0.35) * 44.0, 0.0, 38.0)
+        arr -= shadow[:, :, None]
+
+        # Soft phone-hand shadow blob in one corner
+        hand_dist = ((xx - w * 0.85) / (w * 0.45)) ** 2 + ((yy - h * 0.82) / (h * 0.35)) ** 2
+        arr -= 18.0 * np.exp(-hand_dist * 1.4)[:, :, None]
+        arr += RNG.normal(0.0, 3.6, size=(h, w))[:, :, None]
+
+        out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+        out = ImageEnhance.Contrast(out).enhance(1.05)
+        desk_bg = (142, 128, 112)
+        out = _apply_perspective_quad(out, fill_rgb=desk_bg, strength=22.0)
+        ang = float(RNG.uniform(-1.4, 1.4)) if angle_deg is None else float(angle_deg)
+        return out.rotate(ang, resample=Image.BICUBIC, fillcolor=desk_bg)
+
+    # Default: "aged_fold"
     if fold_horizontal or fold_vertical:
         img = add_fold_creases(img, horizontal_fracs=fold_horizontal, vertical_fracs=fold_vertical)
     if punch_holes or staple_rust:
@@ -395,9 +534,33 @@ def apply_scan_effects(
     out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
     out = ImageEnhance.Contrast(out).enhance(1.06)
     out = out.filter(ImageFilter.GaussianBlur(radius=0.22))
-    # Scanner skew (0.5 to 1.3 deg)
-    out = out.rotate(angle_deg, resample=Image.BICUBIC, fillcolor=(paper_rgb[0] - 8, paper_rgb[1] - 8, paper_rgb[2] - 8))
-    return out
+    ang = 0.75 if angle_deg is None else float(angle_deg)
+    return out.rotate(ang, resample=Image.BICUBIC, fillcolor=(paper_rgb[0] - 8, paper_rgb[1] - 8, paper_rgb[2] - 8))
+
+
+def apply_scan_effects(
+    img: Image.Image,
+    angle_deg: float = 0.75,
+    paper_rgb: Tuple[int, int, int] = (237, 229, 209),
+    noise_std: float = 3.5,
+    fold_horizontal: Tuple[float, ...] = (0.33, 0.67),
+    fold_vertical: Tuple[float, ...] = (),
+    punch_holes: bool = False,
+    staple_rust: bool = False,
+    mode: str = "aged_fold",
+) -> Image.Image:
+    """Backward-compatible wrapper around apply_scan_degradation."""
+    return apply_scan_degradation(
+        img,
+        mode=mode,
+        angle_deg=angle_deg,
+        paper_rgb=paper_rgb,
+        noise_std=noise_std,
+        fold_horizontal=fold_horizontal,
+        fold_vertical=fold_vertical,
+        punch_holes=punch_holes,
+        staple_rust=staple_rust,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1223,6 +1386,7 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
     d1 = ImageDraw.Draw(p1)
     d1.text((1110, PAGE_H - 115), "Page 1 of 2", fill=(70, 68, 64), font=FONTS["mono"](17))
 
+    deg_mode = cfg.get("degradation_mode", "aged_fold")
     p1 = apply_scan_effects(
         p1,
         angle_deg=cfg.get("skew1", -0.85),
@@ -1232,6 +1396,7 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
         fold_vertical=(0.50,) if is_legacy else (),
         punch_holes=True,
         staple_rust=is_legacy,
+        mode=deg_mode,
     )
     if save_p1_preview is not None:
         save_p1_preview.parent.mkdir(parents=True, exist_ok=True)
@@ -1316,6 +1481,7 @@ def build_sale_deed_pdf(out_pdf: Path, cfg: Dict, save_p1_preview: Optional[Path
         fold_vertical=(0.50,) if is_legacy else (),
         punch_holes=True,
         staple_rust=False,
+        mode=deg_mode,
     )
     images_to_pdf([p1, p2], out_pdf)
 
@@ -1368,9 +1534,9 @@ def build_patta_chitta_pdf(out_pdf: Path, cfg: Dict) -> None:
     if cfg.get("notes"):
         d = ImageDraw.Draw(img)
         box_top = y
-        d.rectangle((95, box_top, PAGE_W - 95, box_top + 138), fill=(246, 240, 220), outline=(140, 110, 45), width=2)
+        d.rectangle((95, box_top, PAGE_W - 95, box_top + 162), fill=(246, 240, 220), outline=(140, 110, 45), width=2)
         draw_text_auto(img, (115, box_top + 14), "வருவாய்த் துறை குறிப்பு / REVENUE OFFICE OBSERVATION:", FONTS["sans_b"](18), (120, 75, 10), bold=True)
-        draw_wrapped_text(img, 115, box_top + 48, cfg["notes"], FONTS["sans"](17), 1170, (40, 35, 20), 6)
+        draw_wrapped_text(img, 115, box_top + 48, cfg["notes"], FONTS["sans"](16), 1170, (40, 35, 20), 7)
 
     # QR Code mock + Digital Verification Box
     d = ImageDraw.Draw(img)
@@ -1411,115 +1577,159 @@ def build_patta_chitta_pdf(out_pdf: Path, cfg: Dict) -> None:
         noise_std=3.0,
         fold_horizontal=(0.50,),
         punch_holes=True,
+        mode=cfg.get("degradation_mode", "aged_fold"),
     )
     images_to_pdf([img], out_pdf)
 
 
 def build_vao_adangal_png(out_png: Path, cfg: Dict) -> None:
-    """Generate a scanned bilingual VAO Adangal register PNG with jagged Tamil+English handwriting & seal."""
+    """Generate a scanned VAO Adangal register PNG (bilingual or pure Tamil-only) with jagged handwriting & seal."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     paper_rgb = (234, 226, 204)  # Aged VAO ledger paper
     img = create_aged_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, mottle_strength=9.5, fiber_strength=4.5)
     d = ImageDraw.Draw(img)
     ink = (25, 25, 30)
+    tamil_only = bool(cfg.get("tamil_only", False))
 
     d.rectangle((62, 65, PAGE_W - 60, PAGE_H - 70), outline=(70, 55, 40), width=3)
 
-    h1 = "கிராமக் கணக்கு எண். 2 — அடங்கல் பதிவேடு"
-    h2 = "(VILLAGE ACCOUNT NO. 2 — ADANGAL EXTRACT)"
-    h3 = (
-        f"மாவட்டம் (District): {cfg['district_ta']} ({cfg['district']})  |  "
-        f"வட்டம் (Taluk): {cfg['taluk_ta']} ({cfg['taluk']})  |  "
-        f"கிராமம் (Village): {cfg['village_ta']} ({cfg['village']})"
-    )
-    h4 = f"பசலி ஆண்டு (Fasli Year): {cfg['fasli']}  |  நாள் (Extract Date): {cfg['extract_date']}"
+    if tamil_only:
+        h1 = "கிராமக் கணக்கு எண். 2 — அடங்கல் பதிவேடு"
+        h2 = "தமிழ்நாடு அரசு வருவாய்த் துறை — கிராம நிர்வாக அலுவலகம்"
+        h3 = f"மாவட்டம்: {cfg['district_ta']}  |  வட்டம்: {cfg['taluk_ta']}  |  கிராமம்: {cfg['village_ta']}"
+        h4 = f"பசலி ஆண்டு: {cfg['fasli']}  |  வழங்கிய நாள்: {cfg['extract_date']}"
+        draw_centered_text_auto(img, PAGE_W // 2, 82, h1, FONTS["sans_b"](25), ink, bold=True)
+        draw_centered_text_auto(img, PAGE_W // 2, 120, h2, FONTS["sans_b"](19), (45, 45, 50), bold=True)
+        f_h3 = fit_font_for_width(d, h3, FONTS["sans"], 18, PAGE_W - 180, min_size=14)
+        draw_centered_text_auto(img, PAGE_W // 2, 154, h3, f_h3, ink)
+        draw_centered_text_auto(img, PAGE_W // 2, 186, h4, FONTS["sans"](17), (60, 55, 50))
+        d.line((75, 224, PAGE_W - 75, 224), fill=(70, 55, 40), width=2)
 
-    draw_centered_text_auto(img, PAGE_W // 2, 82, h1, FONTS["sans_b"](25), ink, bold=True)
-    draw_centered_text_auto(img, PAGE_W // 2, 118, h2, FONTS["serif_b"](21), ink, bold=True)
-    f_h3 = fit_font_for_width(d, h3, FONTS["sans"], 18, PAGE_W - 180, min_size=14)
-    draw_centered_text_auto(img, PAGE_W // 2, 152, h3, f_h3, ink)
-    draw_centered_text_auto(img, PAGE_W // 2, 184, h4, FONTS["sans"](17), (60, 55, 50))
-    d.line((75, 222, PAGE_W - 75, 222), fill=(70, 55, 40), width=2)
+        y = 248
+        y = draw_table(
+            img, 82, y, [120, 115, 225, 165, 205],
+            ["புல எண்", "பட்டா எண்", "பட்டாதாரர் பெயர்", "பரப்பளவு", "சாகுபடி / பயன்பாடு"],
+            cfg["rows"], FONTS["sans_b"](16), FONTS["sans"](15), hdr_fill=(222, 214, 192), pad_x=8, pad_y=9
+        ) + 28
+        y = draw_table(
+            img, 82, y, [275, 555],
+            ["பதிவேடு தலைப்பு", "கிராம நிர்வாகப் பதிவு விவரம்"],
+            cfg["ledger_details"], FONTS["sans_b"](16), FONTS["sans"](16), hdr_fill=(222, 214, 192), pad_x=8, pad_y=9
+        ) + 34
+    else:
+        h1 = "கிராமக் கணக்கு எண். 2 — அடங்கல் பதிவேடு"
+        h2 = "(VILLAGE ACCOUNT NO. 2 — ADANGAL EXTRACT)"
+        h3 = (
+            f"மாவட்டம் (District): {cfg['district_ta']} ({cfg['district']})  |  "
+            f"வட்டம் (Taluk): {cfg['taluk_ta']} ({cfg['taluk']})  |  "
+            f"கிராமம் (Village): {cfg['village_ta']} ({cfg['village']})"
+        )
+        h4 = f"பசலி ஆண்டு (Fasli Year): {cfg['fasli']}  |  நாள் (Extract Date): {cfg['extract_date']}"
 
-    y = 248
-    y = draw_table(
-        img, 82, y, [130, 125, 215, 160, 200],
-        ["புல எண்\nSurvey No.", "பட்டா எண்\nPatta No.", "பட்டாதாரர் பெயர்\nPattadar", "பரப்பளவு\nExtent", "சாகுபடி / பயன்பாடு\nCrop / Land Use"],
-        cfg["rows"], FONTS["sans_b"](15), FONTS["sans"](15), hdr_fill=(222, 214, 192), pad_x=8, pad_y=8
-    ) + 28
+        draw_centered_text_auto(img, PAGE_W // 2, 82, h1, FONTS["sans_b"](25), ink, bold=True)
+        draw_centered_text_auto(img, PAGE_W // 2, 118, h2, FONTS["serif_b"](21), ink, bold=True)
+        f_h3 = fit_font_for_width(d, h3, FONTS["sans"], 18, PAGE_W - 180, min_size=14)
+        draw_centered_text_auto(img, PAGE_W // 2, 152, h3, f_h3, ink)
+        draw_centered_text_auto(img, PAGE_W // 2, 184, h4, FONTS["sans"](17), (60, 55, 50))
+        d.line((75, 222, PAGE_W - 75, 222), fill=(70, 55, 40), width=2)
 
-    y = draw_table(
-        img, 82, y, [275, 555],
-        ["பதிவேடு விவரம் / Register Field", "கிராம நிர்வாகப் பதிவு / VAO Ledger Entry"],
-        cfg["ledger_details"], FONTS["sans_b"](16), FONTS["sans"](16), hdr_fill=(222, 214, 192), pad_x=8, pad_y=9
-    ) + 34
+        y = 248
+        y = draw_table(
+            img, 82, y, [130, 125, 215, 160, 200],
+            ["புல எண்\nSurvey No.", "பட்டா எண்\nPatta No.", "பட்டாதாரர் பெயர்\nPattadar", "பரப்பளவு\nExtent", "சாகுபடி / பயன்பாடு\nCrop / Land Use"],
+            cfg["rows"], FONTS["sans_b"](15), FONTS["sans"](15), hdr_fill=(222, 214, 192), pad_x=8, pad_y=8
+        ) + 28
 
-    # Red margin vertical rule + handwritten bilingual VAO annotations
+        y = draw_table(
+            img, 82, y, [275, 555],
+            ["பதிவேடு விவரம் / Register Field", "கிராம நிர்வாகப் பதிவு / VAO Ledger Entry"],
+            cfg["ledger_details"], FONTS["sans_b"](16), FONTS["sans"](16), hdr_fill=(222, 214, 192), pad_x=8, pad_y=9
+        ) + 34
+
+    # Red margin vertical rule + handwritten VAO annotations
     blue_pen = (18, 42, 138)
     red_pen = (165, 24, 34)
     d = ImageDraw.Draw(img)
     d.line((928, 248, 928, 960), fill=red_pen, width=3)
 
+    margin_hdr = "கிராம நிர்வாக அலுவலர் குறிப்பு:" if tamil_only else "VAO குறிப்பு / FIELD NOTE:"
     img, _ = draw_realistic_handwriting(
-        img, 946, 252, "VAO குறிப்பு / FIELD NOTE:",
-        font_size=21, ink_rgb=red_pen, max_width=365, seed_offset=11, line_slant_deg=-0.5
+        img, 946, 252, margin_hdr,
+        font_size=20 if tamil_only else 21, ink_rgb=red_pen, max_width=365, seed_offset=11, line_slant_deg=-0.5
     )
 
-    my = 304
+    my = 312 if tamil_only else 304
     for idx, line in enumerate(cfg["margin_note_lines"]):
         img, my = draw_realistic_handwriting(
             img, 948, my, line,
             font_size=19, ink_rgb=blue_pen, max_width=365, line_spacing=10,
             seed_offset=20 + idx * 13,
-            double_underline_phrases=["ABSENT", "பட்டா 814-ல்", "செய்யப்படவில்லை!"],
+            double_underline_phrases=cfg.get("margin_underlines", ["ABSENT", "பட்டா 814-ல்", "செய்யப்படவில்லை!"]),
             line_slant_deg=-0.35,
         )
         my += 12
 
     # Bottom handwritten inspection & kist endorsement box
     box_top = max(y, 920)
-    box_h = 460
+    box_h = 470
     d = ImageDraw.Draw(img)
     d.rectangle((82, box_top, 910, box_top + box_h), outline=blue_pen, width=2)
+    box_hdr = "கள ஆய்வு மற்றும் கிஸ்து குறிப்பு (கையெழுத்து):" if tamil_only else "VAO ஆய்வு & கிஸ்து குறிப்பு / Inspection Note (Handwritten):"
     img, _ = draw_realistic_handwriting(
-        img, 100, box_top + 16, "VAO ஆய்வு & கிஸ்து குறிப்பு / Inspection Note (Handwritten):",
+        img, 100, box_top + 16, box_hdr,
         font_size=20, ink_rgb=red_pen, max_width=790, seed_offset=55
     )
     d = ImageDraw.Draw(img)
-    d.line((100, box_top + 52, 740, box_top + 52), fill=red_pen, width=2)
+    d.line((100, box_top + 54, 740, box_top + 54), fill=red_pen, width=2)
 
-    by = box_top + 74
+    by = box_top + 76
     for idx, line in enumerate(cfg["bottom_note_lines"]):
         img, by = draw_realistic_handwriting(
             img, 102, by, line,
             font_size=20, ink_rgb=blue_pen, max_width=790, line_spacing=11,
             seed_offset=80 + idx * 17,
-            double_underline_phrases=["Rs. 420/-", "oral family split", "வாய்மொழி பாகப்பிரிவினை"],
+            double_underline_phrases=cfg.get("bottom_underlines", ["Rs. 420/-", "oral family split", "வாய்மொழி பாகப்பிரிவினை"]),
             line_slant_deg=0.25,
         )
         by += 14
 
-    # Jagged VAO signature + distressed bilingual VAO round seal + Certified True Copy stamp
+    sig_prefix = "ஒப்பம் / " if tamil_only else "Sd/- "
     img, _ = draw_realistic_handwriting(
-        img, 950, box_top + 275, f"Sd/- {cfg['vao_name']}",
-        font_size=23, ink_rgb=blue_pen, max_width=370, seed_offset=99, line_slant_deg=-1.8
+        img, 950, box_top + 275, f"{sig_prefix}{cfg['vao_name']}",
+        font_size=22, ink_rgb=blue_pen, max_width=370, seed_offset=99, line_slant_deg=-1.8
     )
-    draw_text_auto(img, (946, box_top + 320), f"கிராம நிர்வாக அலுவலர் / VAO", FONTS["sans"](16), ink)
-    draw_text_auto(img, (946, box_top + 348), f"{cfg['village_ta']} ({cfg['village']} Village)", FONTS["sans"](16), ink)
-
-    img = draw_circular_stamp(
-        img, 1120, box_top + 145, 98,
-        top_text=f"கிராம நிர்வாக அலுவலர், {cfg['village_ta']}",
-        center_text=f"VAO SEAL, {cfg['village'].upper()}",
-        bottom_text=f"{cfg['taluk_ta']} / {cfg['taluk'].upper()}",
-        ink_rgba=(28, 48, 138, 190),
-    )
-    img = draw_rect_stamp(
-        img, 102, box_top + box_h + 26, 365, 76,
-        ["உண்மை நகல் / CERTIFIED TRUE COPY", f"VAO, {cfg['village_ta']} ({cfg['village'].upper()})"],
-        ink_rgba=(132, 26, 36, 180),
-        font_size=15,
-    )
+    if tamil_only:
+        draw_text_auto(img, (946, box_top + 320), "கிராம நிர்வாக அலுவலர்", FONTS["sans"](16), ink)
+        draw_text_auto(img, (946, box_top + 348), f"{cfg['village_ta']} கிராமம்", FONTS["sans"](16), ink)
+        img = draw_circular_stamp(
+            img, 1120, box_top + 145, 98,
+            top_text="கிராம நிர்வாக அலுவலர்",
+            center_text=cfg["village_ta"],
+            bottom_text=f"{cfg['taluk_ta']} வட்டம்",
+            ink_rgba=(28, 48, 138, 190),
+        )
+        img = draw_rect_stamp(
+            img, 102, box_top + box_h + 26, 365, 76,
+            ["உண்மை நகல்", f"கிராம நிர்வாக அலுவலர், {cfg['village_ta']}"],
+            ink_rgba=(132, 26, 36, 180),
+            font_size=15,
+        )
+    else:
+        draw_text_auto(img, (946, box_top + 320), "கிராம நிர்வாக அலுவலர் / VAO", FONTS["sans"](16), ink)
+        draw_text_auto(img, (946, box_top + 348), f"{cfg['village_ta']} ({cfg['village']} Village)", FONTS["sans"](16), ink)
+        img = draw_circular_stamp(
+            img, 1120, box_top + 145, 98,
+            top_text=f"கிராம நிர்வாக அலுவலர், {cfg['village_ta']}",
+            center_text=f"VAO SEAL, {cfg['village'].upper()}",
+            bottom_text=f"{cfg['taluk_ta']} / {cfg['taluk'].upper()}",
+            ink_rgba=(28, 48, 138, 190),
+        )
+        img = draw_rect_stamp(
+            img, 102, box_top + box_h + 26, 365, 76,
+            ["உண்மை நகல் / CERTIFIED TRUE COPY", f"VAO, {cfg['village_ta']} ({cfg['village'].upper()})"],
+            ink_rgba=(132, 26, 36, 180),
+            font_size=15,
+        )
 
     img = apply_scan_effects(
         img,
@@ -1530,6 +1740,7 @@ def build_vao_adangal_png(out_png: Path, cfg: Dict) -> None:
         fold_vertical=(0.52,),
         punch_holes=True,
         staple_rust=True,
+        mode=cfg.get("degradation_mode", "aged_fold"),
     )
     img.save(out_png, format="PNG")
 
@@ -1621,6 +1832,7 @@ def build_ec_pdf(out_pdf: Path, cfg: Dict) -> None:
         noise_std=3.0,
         fold_horizontal=(0.50,),
         punch_holes=True,
+        mode=cfg.get("degradation_mode", "aged_fold"),
     )
     images_to_pdf([img], out_pdf)
 
@@ -1688,8 +1900,17 @@ def build_fmb_sketch_png(out_png: Path, cfg: Dict) -> None:
         ax.plot([ox1, ox2], [oy1, oy2], linestyle=":", color="#1D4ED8", linewidth=1.4)
     for sx1, sy1, sx2, sy2 in cfg.get("subdiv_lines", []):
         ax.plot([sx1, sx2], [sy1, sy2], linestyle="-.", color="#15803D", linewidth=1.6)
+    for px1, py1, px2, py2 in cfg.get("pencil_splits", []):
+        ax.plot([px1, px2], [py1, py2], linestyle=":", color="#4B5563", linewidth=2.1)
 
     zoom = 72.0 / dpi  # 1:1 pixel mapping inside matplotlib figure
+
+    for px, py, ptxt in cfg.get("pencil_labels", []):
+        p_im = _make_label_box_rgba(
+            ptxt, font_size=14, bold=False, text_rgb=(55, 65, 81),
+            bg_rgba=(232, 222, 198, 210), edge_rgba=(107, 114, 128, 180), edge_w=1, pad_x=6, pad_y=4,
+        )
+        ax.add_artist(AnnotationBbox(OffsetImage(np.asarray(p_im), zoom=zoom), (px, py), frameon=False))
 
     for lx, ly, txt, rot in cfg["edge_labels"]:
         lbl_im = _make_label_box_rgba(
@@ -1774,16 +1995,356 @@ def build_fmb_sketch_png(out_png: Path, cfg: Dict) -> None:
         ink_rgba=(132, 28, 36, 175),
         font_size=13,
     )
+    if cfg.get("ink_blotch"):
+        bx, by, br = cfg["ink_blotch"]
+        im = draw_ink_blotch(im, bx, by, br)
+
     im = apply_scan_effects(
         im,
         angle_deg=0.60,
         paper_rgb=(241, 234, 215),
         noise_std=3.4,
-        fold_horizontal=(0.50,),
-        fold_vertical=(0.50,),
+        fold_horizontal=cfg.get("fold_horizontal", (0.50,)),
+        fold_vertical=cfg.get("fold_vertical", (0.50,)),
         punch_holes=False,
+        mode=cfg.get("degradation_mode", "aged_fold"),
     )
     im.save(out_png, format="PNG")
+
+
+def build_koorchit_notebook_png(out_png: Path, cfg: Dict) -> None:
+    """Render an informal handwritten Koorchit (family arrangement) on ruled notebook paper (phone-photo look)."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    paper_rgb = (240, 234, 216)
+    img = create_ruled_notebook_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, line_step=48)
+    img = draw_coffee_ring_stain(img, 1180, 240, radius=92)
+    blue_pen = (18, 42, 138)
+    black_pen = (28, 30, 36)
+
+    img, y = draw_realistic_handwriting(
+        img, 165, 112, cfg["title"],
+        font_size=26, ink_rgb=(142, 24, 34), max_width=1080, seed_offset=501,
+        double_underline_phrases=[cfg["underline_title"]], line_slant_deg=-0.4
+    )
+    img, y = draw_realistic_handwriting(
+        img, 165, y + 18, cfg["date_line"],
+        font_size=22, ink_rgb=blue_pen, max_width=1080, seed_offset=505, line_slant_deg=0.3
+    )
+    y += 26
+    for idx, para in enumerate(cfg["paragraphs"]):
+        img, y = draw_realistic_handwriting(
+            img, 165, y, para,
+            font_size=22, ink_rgb=blue_pen, max_width=1060, line_spacing=18,
+            seed_offset=520 + idx * 19,
+            double_underline_phrases=cfg.get("underlines", []),
+            line_slant_deg=-0.25 if idx % 2 == 0 else 0.3,
+        )
+        y += 22
+
+    # Informal handwritten share table / list
+    y += 14
+    for idx, row_line in enumerate(cfg["share_lines"]):
+        img, y = draw_realistic_handwriting(
+            img, 200, y, row_line,
+            font_size=22, ink_rgb=black_pen, max_width=1010, line_spacing=14,
+            seed_offset=600 + idx * 11,
+            double_underline_phrases=cfg.get("share_underlines", []),
+        )
+        y += 12
+
+    # Signatures & thumbprints of ONLY participating heirs + elder witness (no stamp, no SRO registration)
+    y = max(y + 42, 1340)
+    img, _ = draw_realistic_handwriting(
+        img, 165, y, cfg["sign_heading"],
+        font_size=21, ink_rgb=(142, 24, 34), max_width=1050, seed_offset=660
+    )
+    sy = y + 52
+    for idx, sig in enumerate(cfg["signatories"]):
+        img, _ = draw_realistic_handwriting(
+            img, 190, sy, sig,
+            font_size=22, ink_rgb=blue_pen, max_width=650, seed_offset=680 + idx * 13
+        )
+        img = draw_thumbprint_smudge(img, 1020, sy + 20, seed=70 + idx)
+        sy += 110
+
+    img, _ = draw_realistic_handwriting(
+        img, 165, sy + 20, cfg["witness_line"],
+        font_size=20, ink_rgb=black_pen, max_width=1050, seed_offset=740
+    )
+
+    img = apply_scan_degradation(
+        img,
+        mode="phone_photo_shadow",
+        angle_deg=-1.1,
+        paper_rgb=paper_rgb,
+        fold_horizontal=(0.35, 0.70),
+        fold_vertical=(0.50,),
+    )
+    img.save(out_png, format="PNG")
+
+
+def build_lawyer_note_pdf(out_pdf: Path, cfg: Dict) -> None:
+    """Render an advocate's 1-page preliminary title scrutiny slip & death record note."""
+    paper_rgb = (245, 243, 238)
+    img = create_aged_paper(PAGE_W, PAGE_H, base_rgb=paper_rgb, mottle_strength=3.5, fiber_strength=2.2)
+    d = ImageDraw.Draw(img)
+    ink = (22, 26, 34)
+
+    # Letterhead border
+    d.rectangle((72, 72, PAGE_W - 72, PAGE_H - 82), outline=(45, 58, 88), width=3)
+    d.rectangle((72, 72, PAGE_W - 72, 255), fill=(228, 233, 242), outline=(45, 58, 88), width=3)
+
+    draw_centered_text_auto(img, PAGE_W // 2, 92, cfg["advocate_name"], FONTS["sans_b"](25), (20, 38, 82), bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 132, cfg["advocate_title"], FONTS["sans_b"](19), ink, bold=True)
+    draw_centered_text_auto(img, PAGE_W // 2, 168, cfg["advocate_addr"], FONTS["sans"](16), (55, 62, 75))
+    draw_centered_text_auto(img, PAGE_W // 2, 206, f"Ref: {cfg['ref_no']}   |   Date: {cfg['date']}", FONTS["mono_b"](17), (35, 42, 60))
+
+    y = 290
+    draw_centered_text_auto(img, PAGE_W // 2, y, cfg["doc_heading"], FONTS["sans_b"](22), (138, 28, 36), bold=True)
+    y += 52
+
+    meta_rows = [[k, v] for k, v in cfg["meta_pairs"]]
+    y = draw_table(img, 105, y, [380, 810], None, meta_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(226, 228, 234)) + 34
+
+    draw_text_auto(img, (105, y), cfg["produced_heading"], FONTS["sans_b"](19), (20, 38, 82), bold=True)
+    y += 38
+    for line in cfg["produced_items"]:
+        y = draw_wrapped_text(img, 125, y, f"• {line}", FONTS["sans"](17), 1140, ink, 8) + 6
+
+    y += 22
+    draw_text_auto(img, (105, y), cfg["missing_heading"], FONTS["sans_b"](19), (148, 28, 34), bold=True)
+    y += 38
+    for idx, line in enumerate(cfg["missing_items"], 1):
+        y = draw_wrapped_text(img, 125, y, f"{idx}. {line}", FONTS["sans"](17), 1140, ink, 8) + 8
+
+    y += 24
+    d = ImageDraw.Draw(img)
+    d.rectangle((105, y, PAGE_W - 105, y + 148), fill=(249, 244, 228), outline=(140, 110, 45), width=2)
+    draw_text_auto(img, (125, y + 14), "PRELIMINARY OPINION STATUS / முதற்கட்டக் குறிப்பு:", FONTS["sans_b"](18), (120, 72, 12), bold=True)
+    draw_wrapped_text(img, 125, y + 48, cfg["status_note"], FONTS["sans"](17), 1150, (35, 32, 24), 7)
+
+    img, _ = draw_realistic_handwriting(
+        img, 910, PAGE_H - 255, f"Sd/- {cfg['sign_name']}",
+        font_size=24, ink_rgb=(20, 42, 132), max_width=400, seed_offset=790, line_slant_deg=-1.5
+    )
+    draw_text_auto(img, (910, PAGE_H - 205), "Advocate / Title Scrutiny Counsel", FONTS["sans"](16), ink)
+    img = draw_rect_stamp(
+        img, 115, PAGE_H - 250, 395, 86,
+        ["PRELIMINARY SCRUTINY ONLY", "NOT A FINAL TITLE OPINION", f"DATE: {cfg['date']}"],
+        ink_rgba=(145, 28, 36, 185), font_size=14
+    )
+
+    img = apply_scan_degradation(img, mode="clean_scan", angle_deg=-0.30, paper_rgb=paper_rgb)
+    images_to_pdf([img], out_pdf)
+
+
+def build_stacked_koorchit_and_sale_memo_png(out_png: Path, cfg: Dict) -> None:
+    """Render a tall phone-photo scan of 2 stacked unregistered family slips (2010 Koorchit + 2017 Sale Memo)."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    W, H = 1400, 2240
+    desk_bg = (146, 132, 114)
+    canvas_img = Image.new("RGB", (W, H), desk_bg)
+
+    # Top slip: 2010 Unregistered Koorchit on ruled notebook paper
+    top_h = 1040
+    top_slip = create_ruled_notebook_paper(W - 80, top_h, base_rgb=(241, 234, 214), line_step=44)
+    blue_pen = (18, 42, 138)
+    black_pen = (28, 30, 36)
+    red_pen = (158, 24, 34)
+
+    top_slip, ty = draw_realistic_handwriting(
+        top_slip, 155, 62, cfg["top_title"],
+        font_size=24, ink_rgb=red_pen, max_width=1020, seed_offset=810,
+        double_underline_phrases=[cfg["top_underline"]]
+    )
+    for idx, line in enumerate(cfg["top_lines"]):
+        top_slip, ty = draw_realistic_handwriting(
+            top_slip, 155, ty + 14, line,
+            font_size=21, ink_rgb=blue_pen, max_width=1020, line_spacing=14,
+            seed_offset=825 + idx * 13,
+            double_underline_phrases=cfg.get("top_underlines", []),
+        )
+    ty += 22
+    for idx, sig in enumerate(cfg["top_sigs"]):
+        top_slip, _ = draw_realistic_handwriting(
+            top_slip, 175 + idx * 450, ty, sig,
+            font_size=21, ink_rgb=black_pen, max_width=400, seed_offset=870 + idx
+        )
+    top_slip = draw_coffee_ring_stain(top_slip, 1130, 860, radius=74)
+
+    # Bottom slip: 2017 Unregistered Hand-to-Hand Sale Agreement / Cash Receipt
+    bot_h = 1060
+    bot_slip = create_aged_paper(W - 80, bot_h, base_rgb=(238, 231, 212), mottle_strength=9.0, fiber_strength=4.0)
+    bd = ImageDraw.Draw(bot_slip)
+    bd.rectangle((42, 40, W - 122, bot_h - 40), outline=(72, 62, 48), width=2)
+    draw_centered_text_auto(bot_slip, (W - 80) // 2, 62, cfg["bot_title"], FONTS["sans_b"](22), red_pen, bold=True)
+    draw_centered_text_auto(bot_slip, (W - 80) // 2, 102, cfg["bot_sub"], FONTS["sans_b"](17), black_pen, bold=True)
+    bd.line((65, 138, W - 145, 138), fill=(72, 62, 48), width=2)
+
+    by = 160
+    for idx, para in enumerate(cfg["bot_lines"]):
+        bot_slip, by = draw_realistic_handwriting(
+            bot_slip, 78, by, para,
+            font_size=21, ink_rgb=blue_pen, max_width=1140, line_spacing=14,
+            seed_offset=900 + idx * 17,
+            double_underline_phrases=cfg.get("bot_underlines", []),
+        )
+        by += 14
+
+    by = max(by + 16, 760)
+    for idx, sig in enumerate(cfg["bot_sigs"]):
+        bot_slip, _ = draw_realistic_handwriting(
+            bot_slip, 85 + idx * 520, by, sig,
+            font_size=21, ink_rgb=black_pen, max_width=460, seed_offset=960 + idx
+        )
+        bot_slip = draw_thumbprint_smudge(bot_slip, 290 + idx * 520, by + 90, seed=90 + idx)
+
+    bot_slip = draw_rect_stamp(
+        bot_slip, 820, 610, 385, 76,
+        ["UNREGISTERED PRIVATE MEMO", "NO SRO STAMP / NO REG. FEE"],
+        ink_rgba=(148, 28, 34, 175), font_size=14
+    )
+
+    canvas_img.paste(top_slip, (40, 48))
+    canvas_img.paste(bot_slip, (40, 1130))
+
+    out_img = apply_scan_degradation(
+        canvas_img,
+        mode="phone_photo_shadow",
+        angle_deg=0.95,
+        paper_rgb=desk_bg,
+        fold_horizontal=(0.24, 0.76),
+    )
+    out_img.save(out_png, format="PNG")
+
+
+def build_death_and_moneylender_pdf(out_pdf: Path, cfg: Dict) -> None:
+    """Render 2-page PDF: Page 1 Bilingual Death Certificate; Page 2 Private Moneylender Demand Notice."""
+    # --- Page 1: Bilingual Death Certificate ---
+    p1_bg = (240, 237, 228)
+    p1 = create_aged_paper(PAGE_W, PAGE_H, base_rgb=p1_bg, mottle_strength=5.5, fiber_strength=3.0)
+    d1 = ImageDraw.Draw(p1)
+    ink = (20, 24, 30)
+
+    d1.rectangle((68, 68, PAGE_W - 68, PAGE_H - 78), outline=(45, 58, 78), width=4)
+    d1.rectangle((80, 80, PAGE_W - 80, PAGE_H - 90), outline=(45, 58, 78), width=1)
+    d1.rectangle((80, 80, PAGE_W - 80, 250), fill=(224, 231, 238), outline=(45, 58, 78), width=2)
+
+    draw_centered_text_auto(p1, PAGE_W // 2, 100, "தமிழ்நாடு அரசு / GOVERNMENT OF TAMIL NADU", FONTS["sans_b"](24), (20, 42, 86), bold=True)
+    draw_centered_text_auto(p1, PAGE_W // 2, 140, "இறப்புச் சான்றிதழ் / DEATH CERTIFICATE", FONTS["sans_b"](26), ink, bold=True)
+    draw_centered_text_auto(p1, PAGE_W // 2, 188, f"Form No. 6  |  Reg. No.: {cfg['death_reg_no']}  |  Issued: {cfg['death_issue_date']}", FONTS["mono"](17), (55, 62, 74))
+
+    dc_rows = [[k, v] for k, v in cfg["death_rows"]]
+    y = draw_table(p1, 105, 290, [440, 750], ["விவரம் / Field", "பதிவு விவரம் / Registered Entry"], dc_rows, FONTS["sans_b"](18), FONTS["sans"](18), hdr_fill=(224, 228, 234)) + 55
+
+    draw_wrapped_text(p1, 105, y, cfg["death_cert_footer"], FONTS["sans"](18), 1180, ink, 9)
+    p1 = draw_circular_stamp(
+        p1, 310, PAGE_H - 255, 92,
+        top_text="பிறப்பு இறப்பு பதிவாளர்",
+        center_text="REGISTRAR SEAL",
+        bottom_text=cfg["death_office_short"],
+        ink_rgba=(28, 52, 138, 185),
+    )
+    p1, _ = draw_realistic_handwriting(p1, 880, PAGE_H - 270, "Sd/- Registrar (Birth & Death)", font_size=22, ink_rgb=(20, 42, 130), max_width=410, seed_offset=1010)
+    draw_text_auto(p1, (880, PAGE_H - 220), cfg["death_office_full"], FONTS["sans"](16), ink)
+    p1 = apply_scan_degradation(p1, mode="aged_fold", angle_deg=-0.65, paper_rgb=p1_bg, fold_horizontal=(0.50,), punch_holes=True)
+
+    # --- Page 2: 2026 Private Moneylender Demand Notice ---
+    p2_bg = (242, 236, 222)
+    p2 = create_aged_paper(PAGE_W, PAGE_H, base_rgb=p2_bg, mottle_strength=6.5, fiber_strength=3.5)
+    d2 = ImageDraw.Draw(p2)
+    d2.rectangle((70, 70, PAGE_W - 70, PAGE_H - 80), outline=(128, 32, 32), width=3)
+    d2.rectangle((70, 70, PAGE_W - 70, 240), fill=(246, 232, 228), outline=(128, 32, 32), width=3)
+
+    draw_centered_text_auto(p2, PAGE_W // 2, 94, cfg["lender_name"], FONTS["sans_b"](27), (138, 22, 28), bold=True)
+    draw_centered_text_auto(p2, PAGE_W // 2, 138, cfg["lender_sub"], FONTS["sans_b"](18), ink, bold=True)
+    draw_centered_text_auto(p2, PAGE_W // 2, 182, f"Ref: {cfg['notice_ref']}   |   Date: {cfg['notice_date']}", FONTS["mono_b"](17), (45, 45, 52))
+
+    y = 278
+    draw_centered_text_auto(p2, PAGE_W // 2, y, cfg["notice_heading"], FONTS["sans_b"](22), (145, 22, 28), bold=True)
+    y += 54
+    y = draw_wrapped_text(p2, 105, y, f"TO:\n{cfg['borrower_block']}", FONTS["sans_b"](18), 1180, ink, 7) + 22
+
+    for para in cfg["notice_paragraphs"]:
+        y = draw_wrapped_text(p2, 105, y, para, FONTS["sans"](18), 1180, ink, 9) + 18
+
+    loan_rows = [[k, v] for k, v in cfg["loan_summary_rows"]]
+    y = draw_table(p2, 105, y + 8, [430, 760], None, loan_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(242, 226, 222)) + 36
+
+    p2, _ = draw_realistic_handwriting(p2, 870, PAGE_H - 255, f"For {cfg['lender_short']}", font_size=23, ink_rgb=(135, 22, 28), max_width=410, seed_offset=1050)
+    draw_text_auto(p2, (870, PAGE_H - 205), "Proprietor / Authorized Signatory", FONTS["sans"](16), ink)
+    p2 = draw_rect_stamp(
+        p2, 105, PAGE_H - 255, 430, 90,
+        ["FINAL DEMAND NOTICE", f"DEED CUSTODY PLEDGE: {cfg['deed_custody_ref']}", "15 DAYS TO SETTLE"],
+        ink_rgba=(158, 22, 28, 195), font_size=14
+    )
+    p2 = apply_scan_degradation(p2, mode="aged_fold", angle_deg=0.70, paper_rgb=p2_bg, fold_horizontal=(0.33, 0.67), punch_holes=True)
+
+    images_to_pdf([p1, p2], out_pdf)
+
+
+def build_lawyer_notice_and_suit_pdf(out_pdf: Path, cfg: Dict) -> None:
+    """Render 2-page PDF: Page 1 Advocate Draft Family Notice (clean_scan); Page 2 Rival Claim & Civil Suit Summary (aged_fold)."""
+    # --- Page 1: Advocate Draft Sale / Partition Notice ---
+    p1_bg = (246, 245, 242)
+    p1 = create_aged_paper(PAGE_W, PAGE_H, base_rgb=p1_bg, mottle_strength=2.5, fiber_strength=1.8)
+    d1 = ImageDraw.Draw(p1)
+    ink = (22, 24, 30)
+
+    d1.rectangle((70, 70, PAGE_W - 70, PAGE_H - 80), outline=(40, 52, 78), width=3)
+    d1.rectangle((70, 70, PAGE_W - 70, 240), fill=(228, 234, 242), outline=(40, 52, 78), width=3)
+    draw_centered_text_auto(p1, PAGE_W // 2, 92, cfg["advocate_name"], FONTS["sans_b"](24), (20, 38, 84), bold=True)
+    draw_centered_text_auto(p1, PAGE_W // 2, 132, cfg["advocate_sub"], FONTS["sans"](17), ink)
+    draw_centered_text_auto(p1, PAGE_W // 2, 178, f"Date: {cfg['draft_date']}   |   Ref: {cfg['draft_ref']}", FONTS["mono_b"](17), (45, 52, 65))
+
+    y = 278
+    draw_centered_text_auto(p1, PAGE_W // 2, y, cfg["draft_heading"], FONTS["sans_b"](21), (138, 28, 34), bold=True)
+    y += 52
+    for para in cfg["draft_paragraphs"]:
+        y = draw_wrapped_text(p1, 105, y, para, FONTS["sans"](18), 1180, ink, 9) + 18
+
+    seller_rows = [[k, v] for k, v in cfg["proposed_sellers_rows"]]
+    y = draw_table(p1, 105, y + 6, [340, 850], ["Party Role", "Declared Sellers / Instructions Only"], seller_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(228, 232, 238)) + 34
+
+    p1 = draw_rect_stamp(p1, 110, PAGE_H - 245, 420, 84, ["DRAFT LEGAL NOTICE", "INSTRUCTED BY V. MURUGAN ONLY", "VERIFY LEGAL HEIRS"], ink_rgba=(32, 52, 138, 180), font_size=14)
+    p1, _ = draw_realistic_handwriting(p1, 900, PAGE_H - 240, f"Sd/- {cfg['advocate_short']}", font_size=23, ink_rgb=(20, 42, 130), max_width=380, seed_offset=1120)
+    p1 = apply_scan_degradation(p1, mode="clean_scan", angle_deg=-0.25, paper_rgb=p1_bg)
+
+    # --- Page 2: Rival Claim Objection & Civil Suit Summons Summary ---
+    p2_bg = (238, 231, 214)
+    p2 = create_aged_paper(PAGE_W, PAGE_H, base_rgb=p2_bg, mottle_strength=7.5, fiber_strength=3.8)
+    d2 = ImageDraw.Draw(p2)
+    d2.rectangle((68, 68, PAGE_W - 68, PAGE_H - 78), outline=(55, 48, 42), width=3)
+    d2.rectangle((68, 68, PAGE_W - 68, 245), fill=(236, 224, 214), outline=(55, 48, 42), width=3)
+
+    draw_centered_text_auto(p2, PAGE_W // 2, 92, cfg["suit_court_title"], FONTS["sans_b"](23), (128, 24, 28), bold=True)
+    draw_centered_text_auto(p2, PAGE_W // 2, 136, cfg["suit_title"], FONTS["sans_b"](21), ink, bold=True)
+    draw_centered_text_auto(p2, PAGE_W // 2, 184, cfg["suit_ref_line"], FONTS["mono_b"](17), (45, 45, 52))
+
+    y = 280
+    suit_rows = [[k, v] for k, v in cfg["suit_meta_rows"]]
+    y = draw_table(p2, 100, y, [370, 830], None, suit_rows, FONTS["sans_b"](17), FONTS["sans"](17), hdr_fill=(228, 220, 206)) + 30
+
+    draw_text_auto(p2, (100, y), "SUMMARY OF RIVAL CLAIM & REVENUE / COURT PROCEEDINGS:", FONTS["sans_b"](19), (128, 24, 28), bold=True)
+    y += 38
+    for para in cfg["suit_paragraphs"]:
+        y = draw_wrapped_text(p2, 100, y, para, FONTS["sans"](18), 1190, ink, 8) + 16
+
+    p2 = draw_circular_stamp(
+        p2, 270, PAGE_H - 235, 88,
+        top_text="SUB-COURT OFFICE",
+        center_text="O.S. 184/2025",
+        bottom_text="POONAMALLEE",
+        ink_rgba=(132, 28, 34, 185),
+    )
+    p2 = draw_rect_stamp(
+        p2, 710, PAGE_H - 255, 575, 92,
+        ["PENDING DISPUTE — AUTHORITY BOUNDARY", f"REVENUE ENQUIRY: {cfg['tahsildar_ref']}", "CIVIL COURT ADJUDICATION REQUIRED"],
+        ink_rgba=(28, 48, 138, 190), font_size=14
+    )
+    p2 = apply_scan_degradation(p2, mode="aged_fold", angle_deg=0.80, paper_rgb=p2_bg, fold_horizontal=(0.34, 0.67), punch_holes=True)
+
+    images_to_pdf([p1, p2], out_pdf)
 
 
 # ---------------------------------------------------------------------------
@@ -1851,7 +2412,7 @@ def generate_bundle_a() -> None:
             "skew1": -0.95,
             "skew2": 0.80,
         },
-        save_p1_preview=DATA_DIR / "preview_stamp_deed_p1.png",
+        save_p1_preview=None,
     )
 
     build_patta_chitta_pdf(bdir / "02_taluk_patta_chitta_2025.pdf", {
@@ -1870,12 +2431,12 @@ def generate_bundle_a() -> None:
             ["1", "கே. சுப்பிரமணியன் / K. Subramaniyan", "கிருஷ்ணமூர்த்தி ஐயர் / Krishnamoorthy Iyer", "Original Pattadar (இறப்பு 12-03-2011; வாரிசு மாற்றம் இல்லை / No legal heir mutation)"],
         ],
         "land_rows": [
-            ["142", "3B", "புஞ்சை / Punja (Dry)", "0.53.8 ஹெக்டேர்", "1.33 ஏக்கர்", "Rs. 4.80"],
+            ["142", "3B", "புஞ்சை / Punja (Dry)", "0.53.8 ஹெக்டேர்", "1.33 ஏக்கர்", "Rs. 140.00"],
         ],
         "notes": (
-            "குறிப்பு / Notice: பட்டா எண் 814 இன்னும் கே. சுப்பிரமணியன் (K. Subramaniyan) பெயரில் உள்ளது "
-            "(பெயர் எழுத்து வேறுபாடு vs 1994 Sale Deed 'K. Subramanian'). "
-            "பரப்பளவு 0.53.8 ஹெக்டேர் (1.33 ஏக்கர் / Acres) vs 1.40 Acres in Doc 1482/1994."
+            "இப்பட்டா வருவாய்த்துறை கணக்கு அடிப்படையில் வழங்கப்பட்டது. பதிவு ஆவணங்கள் மற்றும் புல அளவை வரைபடத்துடன் "
+            "விண்ணப்பதாரர் தனியாகச் சரிபார்க்கவும். / Extract issued solely from Taluk revenue records. "
+            "Cross-verification with registered title deeds and FMB sketch must be done separately."
         ),
         "skew": 0.65,
     })
@@ -1986,6 +2547,65 @@ def generate_bundle_a() -> None:
         "surveyor_hand_note": "அளவை சரிபார்ப்பு: 421x322 links = 0.53.8 Ha (1.33 Ac). Sub-div unapproved.",
     })
 
+    # 6. Unregistered Family Koorchit (2012) - phone-photo look, 3 resident heirs only
+    build_koorchit_notebook_png(bdir / "06_unregistered_koorchit_2012.png", {
+        "title": "குடும்ப கூறுசீட்டு / INFORMAL FAMILY ARRANGEMENT (KOORCHIT)",
+        "underline_title": "INFORMAL FAMILY ARRANGEMENT",
+        "date_line": "தேதி / Date: 19-08-2012  |  கிராமம் / Village: மாடம்பாக்கம் (Madambakkam)",
+        "paragraphs": [
+            "நாங்கள் மூன்று பேரும் (S. Raghavan, S. Prakash, S. Kavitha) நமது தந்தை காலஞ்சென்ற கே. சுப்பிரமணியன் "
+            "பெயரில் உள்ள சர்வே எண் 142/3B (1.40 ஏக்கர் / Acres) நிலத்தை கீழ்க்கண்டவாறு வாய்மொழியாகப் பிரித்துக் கொள்கிறோம்:",
+            "This informal family arrangement (unregistered) records the understanding among the 3 resident heirs only. "
+            "No stamp paper or SRO registration was executed.",
+        ],
+        "underlines": ["1.40 ஏக்கர்", "வாய்மொழியாகப்", "unregistered"],
+        "share_lines": [
+            "1. S. Raghavan (மூத்த மகன் / Eldest Son) — 50 சென்ட் (0.50 Acres) [North portion]",
+            "2. S. Prakash (இளைய மகன் / Younger Son) — 50 சென்ட் (0.50 Acres) [Middle portion]",
+            "3. S. Kavitha (மகள் / Daughter) — 40 சென்ட் (0.40 Acres) [South portion]",
+        ],
+        "share_underlines": ["50 சென்ட்", "40 சென்ட்"],
+        "sign_heading": "பங்குதாரர்கள் கையொப்பம் & பெருவிரல் ரேகை / Participating Heirs Only (Total 3):",
+        "signatories": [
+            "1. Sd/- S. Raghavan (S/o K. Subramaniyan)",
+            "2. Sd/- S. Prakash (S/o K. Subramaniyan)",
+            "3. Sd/- S. Kavitha (D/o K. Subramaniyan)",
+        ],
+        "witness_line": "சாட்சி / Witness: Sd/- K. Subbaiah (Village Elder, Madambakkam)  [பதிவு செய்யப்படாதது / Unregistered]",
+    })
+
+    # 7. Lawyer Preliminary Scrutiny Note (2025) - partial lawyer silo piece, zero spoilers
+    build_lawyer_note_pdf(bdir / "07_lawyer_preliminary_note_2025.pdf", {
+        "advocate_name": "S. BALASUBRAMANIAN, B.A., B.L.",
+        "advocate_title": "Advocate & Title Scrutiny Counsel — Tambaram Bar Association",
+        "advocate_addr": "No. 19, Court Road, West Tambaram, Chennai - 600045",
+        "ref_no": "SLIP/TBM/2025/118",
+        "date": "15-12-2025",
+        "doc_heading": "PRELIMINARY DOCUMENT SCRUTINY SLIP & DEATH RECORD NOTE",
+        "meta_pairs": [
+            ["Client / Prospective Applicant", "S. Raghavan, S/o Late K. Subramaniyan"],
+            ["Subject Property Cited", "Survey No. 142/3B, Madambakkam Village, Tambaram Taluk"],
+            ["Recorded Death Verification", "K. Subramaniyan — Died on 12-03-2011 (Tambaram Municipal Death Reg. No. D-2011-33-0412)"],
+        ],
+        "produced_heading": "DOCUMENTS PRODUCED AT OFFICE TODAY:",
+        "produced_items": [
+            "Photocopy only of Registered Sale Deed Doc No. 1482/1994 (SRO Tambaram) — original not yet submitted.",
+            "Municipal Death Certificate Extract confirming demise of K. Subramaniyan on 12-03-2011.",
+        ],
+        "missing_heading": "DOCUMENTS REQUIRED BEFORE ISSUING FORMAL LEGAL TITLE OPINION:",
+        "missing_items": [
+            "Tahsildar-issued Legal Heirship Certificate (வாரிசு சான்றிதழ் / Varisu Certificate) listing all surviving Class-I heirs.",
+            "Latest Computerized Patta / Chitta Extract and Village A-Register / VAO Adangal Extract.",
+            "Certified Encumbrance Certificate (EC) from SRO Tambaram covering 1990 to 2026.",
+            "Taluk Surveyor Field Measurement Book (FMB) sketch and original parent title deed for custody check.",
+        ],
+        "status_note": (
+            "Client produced only a 1994 deed photocopy and death date extract. Formal title opinion, partition verification, "
+            "and collateral clearance cannot be issued until original deeds, Varisu certificate, EC, Patta, VAO Adangal, and FMB are furnished."
+        ),
+        "sign_name": "S. Balasubramanian, Adv.",
+    })
+
     gt_a = {
         "bundle_id": "bundle_a_unpartitioned_estate",
         "case_name": "Hero Demo Case — Unpartitioned Ancestral Estate with Deceased Pattadar & Area Drift",
@@ -2027,39 +2647,58 @@ def generate_bundle_a() -> None:
                 "relationship": "Daughter",
                 "status": "LIVING_ABSENT_OVERSEAS",
                 "consent_obtained": False,
-                "notes": "Residing in Singapore; omitted from 2012 oral family split.",
+                "notes": "Residing in Singapore; omitted from 2012 unregistered Koorchit.",
             },
         ],
         "documents": [
             {
                 "filename": "01_sale_deed_1994.pdf",
                 "doc_type": "SALE_DEED",
+                "holder_silo": "DOCUMENT_WRITER_SUBREGISTRAR",
                 "issue_date": "1994-07-14",
                 "key_claims": {"doc_no": "1482/1994", "vendee": "K. Subramanian", "survey_no": "142/3B", "extent_acres": 1.40},
             },
             {
                 "filename": "02_taluk_patta_chitta_2025.pdf",
                 "doc_type": "PATTA_CHITTA",
+                "holder_silo": "TALUK_OFFICE",
                 "issue_date": "2025-11-18",
-                "key_claims": {"patta_no": "814", "pattadar": "K. Subramaniyan", "survey_no": "142/3B", "extent_acres": 1.33, "mutated": False},
+                "key_claims": {"patta_no": "814", "pattadar": "K. Subramaniyan", "survey_no": "142/3B", "extent_acres": 1.33, "kist_inr": 140.0, "mutated": False},
             },
             {
                 "filename": "03_vao_adangal_handwritten_note.png",
                 "doc_type": "VAO_ADANGAL",
+                "holder_silo": "VILLAGE_ACCOUNTANT",
                 "issue_date": "2025-12-04",
-                "key_claims": {"oral_split_year": 2012, "legal_heirs_total": 4, "absent_heirs": 1, "unpaid_kist_inr": 420},
+                "key_claims": {"oral_split_year": 2012, "legal_heirs_total": 4, "absent_heirs": 1, "annual_kist_inr": 140, "unpaid_kist_inr": 420},
             },
             {
                 "filename": "04_subregistrar_ec_1990_2026.pdf",
                 "doc_type": "ENCUMBRANCE_CERTIFICATE",
+                "holder_silo": "DOCUMENT_WRITER_SUBREGISTRAR",
                 "issue_date": "2026-04-10",
                 "key_claims": {"partition_deed_found": False, "active_mortgage_doc": "3915/2008", "mortgagee": "Tambaram PACCS"},
             },
             {
                 "filename": "05_fmb_boundary_sketch.png",
                 "doc_type": "FMB_SKETCH",
+                "holder_silo": "TALUK_OFFICE",
                 "issue_date": "2025-11-18",
                 "key_claims": {"survey_no": "142/3B", "extent_hectares": 0.538, "extent_acres": 1.33},
+            },
+            {
+                "filename": "06_unregistered_koorchit_2012.png",
+                "doc_type": "UNREGISTERED_KOORCHIT",
+                "holder_silo": "FAMILY_LAWYER",
+                "issue_date": "2012-08-19",
+                "key_claims": {"registered": False, "heirs_signed": 3, "shares_cents": [50, 50, 40], "absent_heir_omitted": "D. Meenakshi"},
+            },
+            {
+                "filename": "07_lawyer_preliminary_note_2025.pdf",
+                "doc_type": "LAWYER_SCRUTINY_NOTE",
+                "holder_silo": "FAMILY_LAWYER",
+                "issue_date": "2025-12-15",
+                "key_claims": {"owner_death_date": "2011-03-12", "only_photocopy_produced": True, "varisu_cert_missing": True},
             },
         ],
         "discrepancies": [
@@ -2067,23 +2706,26 @@ def generate_bundle_a() -> None:
                 "discrepancy_id": "DISC-A-01",
                 "category": "UNMUTATED_DECEASED_PATTADAR",
                 "severity": "CRITICAL",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
                 "summary": "Taluk Patta No. 814 (2025) still stands in deceased grandfather K. Subramaniyan's name (expired 12-03-2011) with no legal heir mutation.",
-                "conflicting_sources": ["02_taluk_patta_chitta_2025.pdf", "03_vao_adangal_handwritten_note.png"],
+                "conflicting_sources": ["02_taluk_patta_chitta_2025.pdf", "03_vao_adangal_handwritten_note.png", "07_lawyer_preliminary_note_2025.pdf"],
                 "remediation_action": "Obtain Legal Heirship Certificate and process joint/individual Patta mutation via Tahsildar.",
             },
             {
                 "discrepancy_id": "DISC-A-02",
                 "category": "AREA_EXTENT_DRIFT",
                 "severity": "HIGH",
-                "summary": "0.07-acre area drift: 1994 Sale Deed recites 1.40 Acres, whereas 2025 Patta, VAO Adangal, and FMB sketch record 1.33 Acres (0.53.8 Ha).",
-                "conflicting_sources": ["01_sale_deed_1994.pdf", "02_taluk_patta_chitta_2025.pdf", "05_fmb_boundary_sketch.png"],
+                "resolution_track": "REVENUE_AUTHORITY_DECISION",
+                "summary": "0.07-acre area drift: 1994 Sale Deed and 2012 Koorchit recite 1.40 Acres, whereas 2025 Patta, VAO Adangal, and FMB sketch record 1.33 Acres (0.53.8 Ha).",
+                "conflicting_sources": ["01_sale_deed_1994.pdf", "06_unregistered_koorchit_2012.png", "02_taluk_patta_chitta_2025.pdf", "05_fmb_boundary_sketch.png"],
                 "remediation_action": "Commission Taluk Surveyor demarcation under TN Survey & Boundaries Act, 1923 and cap valuation at 1.33 Acres.",
             },
             {
                 "discrepancy_id": "DISC-A-03",
                 "category": "NAME_SPELLING_MISMATCH",
                 "severity": "MEDIUM",
-                "summary": "Pattadar name spelling mismatch: 'K. Subramanian' in 1994 Sale Deed & EC vs 'K. Subramaniyan' in 2025 Patta & VAO Adangal.",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "Pattadar name spelling mismatch: 'K. Subramanian' in 1994 Sale Deed & EC vs 'K. Subramaniyan' in 2025 Patta, VAO Adangal, Koorchit & Death Extract.",
                 "conflicting_sources": ["01_sale_deed_1994.pdf", "04_subregistrar_ec_1990_2026.pdf", "02_taluk_patta_chitta_2025.pdf"],
                 "remediation_action": "Submit identity/one-and-the-same affidavit and reconcile spelling during Patta mutation.",
             },
@@ -2091,9 +2733,19 @@ def generate_bundle_a() -> None:
                 "discrepancy_id": "DISC-A-04",
                 "category": "ABSENT_CO_HEIR_UNPARTITIONED",
                 "severity": "CRITICAL",
-                "summary": "1 absent co-heir (D. Meenakshi, Singapore) among 4 legal heirs; VAO notes an informal 2012 oral family split, while EC 1990-2026 shows no registered Partition Deed (plus an uncancelled 2008 PACCS mortgage Doc 3915/2008).",
-                "conflicting_sources": ["03_vao_adangal_handwritten_note.png", "04_subregistrar_ec_1990_2026.pdf"],
-                "remediation_action": "Execute registered Partition/Release Deed with all 4 legal heirs (including POA from D. Meenakshi), clear kist arrears, and register Discharge Receipt for Doc 3915/2008.",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "1 absent co-heir (D. Meenakshi, Singapore) among 4 legal heirs; 2012 unregistered Koorchit and VAO note show an informal split among 3 resident heirs only, while EC 1990-2026 shows no registered Partition Deed.",
+                "conflicting_sources": ["03_vao_adangal_handwritten_note.png", "06_unregistered_koorchit_2012.png", "04_subregistrar_ec_1990_2026.pdf"],
+                "remediation_action": "Execute registered Partition/Release Deed with all 4 legal heirs (including consular POA from D. Meenakshi).",
+            },
+            {
+                "discrepancy_id": "DISC-A-05",
+                "category": "UNRELEASED_MORTGAGE_ENCUMBRANCE",
+                "severity": "CRITICAL",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "Uncancelled 2008 Simple Mortgage (Doc No. 3915/2008) in favor of Tambaram Primary Agricultural Co-op Credit Society (Rs. 3,50,000/-) with no registered Discharge Receipt in EC, plus Rs. 420/- unpaid kist arrears.",
+                "conflicting_sources": ["04_subregistrar_ec_1990_2026.pdf", "03_vao_adangal_handwritten_note.png"],
+                "remediation_action": "Clear PACCS loan balance, register Discharge Receipt at SRO Tambaram, and remit pending kist arrears.",
             },
         ],
         "supporting_encumbrance_risks": [
@@ -2104,17 +2756,30 @@ def generate_bundle_a() -> None:
                 "note": "No Discharge Receipt registered in 04_subregistrar_ec_1990_2026.pdf; kist arrears Rs. 420 pending.",
             }
         ],
+        "readiness_assessment": {
+            "overall_status": "HOLD_REMEDIABLE_WITH_HEIR_CONSENT",
+            "fair_sale_readiness": "BLOCKED",
+            "inheritance_readiness": "INCOMPLETE",
+            "bank_pledge_readiness": "HOLD",
+            "dispute_delay_risk": "HIGH",
+            "resolution_path": [
+                "Obtain Legal Heirship (Varisu) Certificate and consular POA/release from D. Meenakshi (Singapore).",
+                "Execute and register a formal Partition Deed among all 4 legal heirs at SRO Tambaram.",
+                "Clear Tambaram PACCS mortgage Doc 3915/2008 and register Discharge Receipt + pay Rs. 420 kist arrears.",
+                "Apply for Patta mutation, name-spelling reconciliation, and Taluk FMB extent verification (1.33 Acres).",
+            ],
+        },
         "expected_outcome": {
-            "discrepancy_count": 4,
+            "discrepancy_count": 5,
             "collateral_status": "COLLATERAL_HOLD",
-            "bankability_score": 34,
+            "bankability_score": 28,
             "temenos_collateral_bridge": {
                 "collateralDecision": "HOLD",
                 "riskGrade": "D-HOLD",
                 "ltvCapPercent": 0,
                 "blockingConditions": [
                     "Unmutated deceased pattadar (Patta 814)",
-                    "Absent 4th co-heir / missing registered Partition Deed",
+                    "Absent 4th co-heir / unregistered 2012 Koorchit / missing registered Partition Deed",
                     "0.07-acre extent drift & pattadar spelling mismatch",
                     "Uncancelled 2008 cooperative mortgage (Doc 3915/2008)",
                 ],
@@ -2205,8 +2870,9 @@ def generate_bundle_b() -> None:
             ["119", "4A (Old Ref: Not Recorded)", "புஞ்சை / Punja (Dry)", "0.34.5 ஹெக்டேர்", "0.85 ஏக்கர்", "Rs. 3.10"],
         ],
         "notes": (
-            "குறிப்பு / Note: மறு அளவை எண் (Resurvey No.) 119/4A பழைய சர்வே எண் ஒப்புமைச் சான்று இல்லாமல் உள்ளது. "
-            "அடமானத்திற்கு முன் பழைய ச.எண் 88/2 (Old S.No. 88/2) உடன் A-Register தொடர்பு சரிபார்க்கவும்."
+            "குறிப்பு / Note: கணினிப் பட்டா (UDR) மறு அளவை எண் 119/4A அடிப்படையில் வழங்கப்பட்டுள்ளது. "
+            "முந்தைய சர்வே எண் ஒப்புமை (A-Register Correlation) மற்றும் எல்லை சரிபார்ப்பு தனியாகப் பெற வேண்டும். / "
+            "Computerized UDR Patta issued for Resurvey No. 119/4A. Prior survey correlation (A-Register) and boundary verification must be obtained separately."
         ),
         "skew": -0.70,
     })
@@ -2229,7 +2895,7 @@ def generate_bundle_b() -> None:
             (1.92, 4.6, "மேற்கு (W): 50.2 m", 91),
         ],
         "center_pos": (5.2, 4.7),
-        "center_label": "மறு அளவை / Resurvey No. 119/4A\nபரப்பளவு: 0.34.5 ஹெக்டேர் (0.85 ஏக்கர் / Acres)\n(பழைய எண் 88/2 இணைப்பு இல்லை / Not Linked)",
+        "center_label": "மறு அளவை / Resurvey No. 119/4A\nபரப்பளவு: 0.34.5 ஹெக்டேர் (0.85 ஏக்கர் / Acres)\n(பழைய எண் இணைப்பு இல்லை / Pre-Resurvey Ref Not Linked)",
         "neighbors": [
             (5.2, 8.42, "வடக்கு / NORTH: ச.எண் 120/2 (பொறம்போக்கு கால்வாய் / Poramboke Canal)", False),
             (5.15, 1.08, "தெற்கு / SOUTH: ச.எண் 119/4B (ஊராட்சி சாலை / Road)", False),
@@ -2268,8 +2934,8 @@ def generate_bundle_b() -> None:
             }
         ],
         "summary_note": (
-            "தேடலில் 1 பதிவு (1989 கிரயப் பத்திரம்) மட்டுமே உள்ளது; நிலுவை அடமானம் எதுவும் இல்லை. "
-            "குறிப்பு: பதிவுத் துறை ஆவணத்தில் பழைய சர்வே எண் 88/2 மட்டுமே உள்ளது; மறு அளவை ஒப்புமை பதிவு இல்லை."
+            "தேடலில் 1 பதிவு (1989 கிரயப் பத்திரம்) மட்டுமே உள்ளது; நிலுவை அடமானம் அல்லது பற்று ஆணை எதுவும் இல்லை. / "
+            "Search reveals 1 registered entry (1989 Sale Deed) and ZERO active mortgages, attachments, or adverse claims."
         ),
         "skew": 0.55,
     })
@@ -2428,8 +3094,9 @@ def generate_bundle_c() -> None:
         "witness_2": "M. Senthil, Poonamallee",
         "vol_no": "4102",
         "pages": "210 - 218",
-        "skew1": -0.55,
-        "skew2": 0.50,
+        "skew1": -0.30,
+        "skew2": 0.25,
+        "degradation_mode": "clean_scan",
     })
 
     build_patta_chitta_pdf(bdir / "02_mutated_patta_2025.pdf", {
@@ -2451,10 +3118,12 @@ def generate_bundle_c() -> None:
             ["205", "1A2", "புஞ்சை / Punja (Dry)", "0.85.0 ஹெக்டேர்", "2.10 ஏக்கர்", "Rs. 6.40"],
         ],
         "notes": (
-            "சரிபார்க்கப்பட்ட தெளிவான ஆவணம் / Verified clean record: பட்டாதாரர் பெயர், சர்வே எண் 205/1A2, "
-            "மற்றும் பரப்பளவு 0.85.0 ஹெக்டேர் (2.10 ஏக்கர் / Acres) கிரயப் பத்திரம் 4210/2018 உடன் முழுமையாகப் பொருந்துகிறது."
+            "குறிப்பு / Note: வட்டாட்சியர் பட்டா மாற்ற ஆணை TK8A/412/2018-19 அடிப்படையில் கணினிப் பட்டா வழங்கப்பட்டது. "
+            "பதிவு ஆவணங்களுடன் தனியாகச் சரிபார்க்கவும். / Computerized Patta issued pursuant to Taluk mutation order "
+            "TK8A/412/2018-19. Independent title verification recommended."
         ),
-        "skew": 0.50,
+        "skew": 0.25,
+        "degradation_mode": "clean_scan",
     })
 
     build_ec_pdf(bdir / "03_subregistrar_ec_2015_2026.pdf", {
@@ -2489,7 +3158,8 @@ def generate_bundle_c() -> None:
             "சர்வே எண் 205/1A2 (01-01-2015 முதல் 31-03-2026 வரை) தேடலில் S. Anitha பெயரில் முழு உரிமைப் பதிவு உள்ளது; "
             "அடமானம், பற்று ஆணை, அல்லது பிற வில்லங்கம் எதுவும் இல்லை (NIL encumbrances)."
         ),
-        "skew": -0.50,
+        "skew": -0.25,
+        "degradation_mode": "clean_scan",
     })
 
     build_fmb_sketch_png(bdir / "04_fmb_aligned_sketch.png", {
@@ -2510,7 +3180,7 @@ def generate_bundle_c() -> None:
             (1.84, 4.7, "மேற்கு (W): 80.0 m", 90),
         ],
         "center_pos": (5.2, 4.7),
-        "center_label": "சர்வே எண் / S.No. 205/1A2\nபரப்பளவு: 0.85.0 ஹெக்டேர் (2.10 ஏக்கர் / Acres)\n(அனைத்து எல்லைகளும் பத்திரம் 4210/2018 உடன் பொருந்துகிறது)",
+        "center_label": "சர்வே எண் / S.No. 205/1A2\nபரப்பளவு: 0.85.0 ஹெக்டேர் (2.10 ஏக்கர் / Acres)\n(ரயத்வாரி புல அளவை வரைபடம் / Ryotwari Field Map)",
         "neighbors": [
             (5.2, 8.45, "வடக்கு / NORTH: ச.எண் 205/1A1 (M. Rajendran)", False),
             (5.2, 1.05, "தெற்கு / SOUTH: ச.எண் 205/1B (30 அடி சாலை / Road)", False),
@@ -2518,6 +3188,7 @@ def generate_bundle_c() -> None:
             (0.98, 4.7, "மேற்கு / WEST\n204/8", False),
         ],
         "surveyor_hand_note": "531x400 links = 0.85.0 Ha (2.10 Ac). அளவை சரிபார்க்கப்பட்டது OK.",
+        "degradation_mode": "clean_scan",
     })
 
     gt_c = {
@@ -2597,6 +3268,588 @@ def generate_bundle_c() -> None:
         json.dump(gt_c, f, indent=2)
 
 
+def generate_bundle_d() -> None:
+    bdir = BUNDLES_DIR / "bundle_d_heavily_entangled_estate"
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    # 1. 1983 Faded Photocopy Sale Deed (Old S.No. 64/2, 2.25 Acres, P. Velayutham)
+    build_sale_deed_pdf(
+        bdir / "01_sro_sale_deed_1983_faded_scan.pdf",
+        {
+            "year": 1983,
+            "stamp_value": "50",
+            "stamp_words": "FIFTY RUPEES",
+            "stamp_words_ta": "ஐம்பது ரூபாய்",
+            "stamp_serial": "AA 104822",
+            "treasury": "Poonamallee Sub-Treasury",
+            "stamp_date": "08-03-1983",
+            "stamp_vendor": "M. Govindasamy",
+            "vendor_lic": "11/KDR/1979",
+            "vendor_sl": "418/83",
+            "doc_no": "742/1983",
+            "fee_receipt": "KDR/83/01945",
+            "sro": "SRO Kundrathur",
+            "sro_ta": "சார்பதிவாளர் அலுவலகம், குன்றத்தூர்",
+            "reg_date": "11-03-1983",
+            "reg_date_words": "Eleventh day of March, One Thousand Nine Hundred and Eighty-Three",
+            "vendor_name": "K. Thiruvengadam",
+            "vendor_relation": "S/o Kuppusamy Mudaliar, aged 55 years",
+            "vendor_address": "16, Bazaar Street, Kuthambakkam, Tiruvallur - 600124",
+            "vendee_name": "P. Velayutham",
+            "vendee_relation": "S/o Periyasamy Gounder, aged 42 years",
+            "vendee_address": "9, West Mada Street, Kuthambakkam, Tiruvallur - 600124",
+            "district": "Tiruvallur",
+            "district_ta": "திருவள்ளூர்",
+            "reg_district": "Chennai South",
+            "reg_district_ta": "தென் சென்னை",
+            "taluk": "Poonamallee",
+            "taluk_ta": "பூந்தமல்லி",
+            "village": "Kuthambakkam",
+            "village_ta": "குத்தம்பாக்கம்",
+            "prior_title": "Registered Partition Deed Doc No. 312/1964 at SRO Kundrathur",
+            "consideration": "48,000",
+            "consideration_words": "Rupees Forty-Eight Thousand Only",
+            "survey_short": "Old S.No. 64/2",
+            "survey_label": "Old Survey No. 64/2",
+            "survey_label_bi": "பழைய சர்வே எண் / Old Survey No. 64/2",
+            "classification": "Ryotwari Punja (Dry Agricultural Land)",
+            "classification_bi": "ரயத்வாரி புஞ்சை நிலம் / Ryotwari Punja (Dry Land)",
+            "extent_acres": 2.25,
+            "extent_hectares": 0.911,
+            "prior_patta": "Old Patta No. 118 (Vendor's Patta)",
+            "prior_patta_bi": "பழைய பட்டா எண் / Old Patta No. 118 (விற்பனையாளர் பட்டா)",
+            "boundaries": {
+                "north": "வடக்கு / North: ச.எண் 64/1 (S.No. 64/1 — A. Gopalakrishnan நிலம்)",
+                "south": "தெற்கு / South: ஊராட்சி வண்டிப் பாதை (Panchayat Cart Track)",
+                "east": "கிழக்கு / East: ச.எண் 65/3 (S.No. 65/3 — M. Rangasamy நிலம்)",
+                "west": "மேற்கு / West: ச.எண் 64/3 (S.No. 64/3 — ஓடை / Odai Stream)",
+            },
+            "witness_1": "R. Subbarayan, Kuthambakkam Village",
+            "witness_2": "T. Muniyandi, Kundrathur",
+            "vol_no": "512",
+            "pages": "88 - 93",
+            "skew1": -2.15,
+            "skew2": 1.95,
+            "degradation_mode": "faded_photocopy",
+        },
+        save_p1_preview=None,
+    )
+
+    # 2. 2025 Unmutated Patta (Resurvey 108/3A, P. Velayudam spelling variant, 2.14 Acres, Rs. 180 Kist)
+    build_patta_chitta_pdf(bdir / "02_taluk_patta_chitta_2025_unmutated.pdf", {
+        "district": "Tiruvallur",
+        "district_ta": "திருவள்ளூர்",
+        "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
+        "village": "Kuthambakkam",
+        "village_ta": "குத்தம்பாக்கம்",
+        "patta_no": "412",
+        "survey_subdiv_display": "108/3A (மறு அளவை / Resurvey UDR Register)",
+        "issue_date": "19-12-2025",
+        "ref_no": "TN-PAT-2025-412-1083A",
+        "mutation_status": "நடப்பில் உள்ள பதிவு / ACTIVE REGISTER ENTRY",
+        "pattadars": [
+            ["1", "பி. வேலாயுதம் / P. Velayudam", "பெரியசாமி கவுண்டர் / Periyasamy Gounder", "பட்டாதாரர் (Recorded Landholder)"],
+        ],
+        "land_rows": [
+            ["108", "3A", "புஞ்சை / Punja (Dry)", "0.86.6 ஹெக்டேர்", "2.14 ஏக்கர்", "Rs. 180.00"],
+        ],
+        "notes": (
+            "இப்பட்டா வருவாய்த்துறை கணக்கு அடிப்படையில் வழங்கப்பட்டது. பதிவு ஆவணங்கள் மற்றும் புல அளவை வரைபடத்துடன் "
+            "விண்ணப்பதாரர் தனியாகச் சரிபார்க்கவும். / Extract issued solely from Taluk revenue records. "
+            "Cross-verification with registered title deeds and FMB sketch must be done separately."
+        ),
+        "skew": 0.70,
+        "degradation_mode": "aged_fold",
+    })
+
+    # 3. Tamil-Only VAO Adangal Extract (2025) - zero English headers or notes
+    build_vao_adangal_png(bdir / "03_vao_adangal_tamil_only_2025.png", {
+        "district": "Tiruvallur",
+        "district_ta": "திருவள்ளூர்",
+        "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
+        "village": "Kuthambakkam",
+        "village_ta": "குத்தம்பாக்கம்",
+        "fasli": "1434 (2024-2025)",
+        "extract_date": "22-12-2025",
+        "vao_name": "செ. பழனிவேல்",
+        "tamil_only": True,
+        "rows": [
+            ["108/3A", "412", "வேலாயுதம் பி.\n(காலஞ்சென்றவர் — 2007)", "2.10 ஏக்கர்\n(0.85.0 ஹெ.)", "புஞ்சை சாகுபடி / தரிசு"],
+        ],
+        "ledger_details": [
+            ["கிஸ்து மற்றும் நிலுவை", "ஆண்டு கிஸ்து ரூ. 180/- | 3 ஆண்டு நிலுவை ரூ. 540/- (பசலி 1432-1434)"],
+            ["அனுபவம் / சுவாதீனம்", "வி. முருகன் மற்றும் குடும்பத்தினர் (வாய்மொழிப் பிரிவினை)"],
+            ["பதிவு பாகப்பிரிவினை விவரம்", "கிராம அலுவலகத்தில் எதுவும் தாக்கல் செய்யப்படவில்லை"],
+        ],
+        "margin_note_lines": [
+            "2007-ல் பட்டாதாரர் பி. வேலாயுதம் இறந்தார்; வாரிசு மாற்றம் இல்லை.",
+            "வடக்கு எல்லை: பாசன வாய்க்கால் / புறம்போக்கு.",
+            "நிலுவை கிஸ்து ரூ. 540/- செலுத்தப்படவில்லை.",
+        ],
+        "margin_underlines": ["வாரிசு மாற்றம் இல்லை.", "ரூ. 540/-"],
+        "bottom_note_lines": [
+            "சகோதரர்கள் வாய்மொழிப் பிரிவினை எனக் கோருகின்றனர்; பிற வாரிசுகள் சம்மதம் / பதிவுப் பத்திரம் இல்லை.",
+            "2017-ல் மூன்றாம் நபர் ஆர். கார்த்திகேயன் வடகிழக்கு பகுதியில் வேலி போட முயற்சி செய்தார்.",
+            "எல்லை மற்றும் பட்டா மாற்றம் குறித்து வட்டாட்சியர் விசாரணை நிலுவையில் உள்ளது.",
+        ],
+        "bottom_underlines": ["வாய்மொழிப் பிரிவினை", "ஆர். கார்த்திகேயன்"],
+        "degradation_mode": "aged_fold",
+    })
+
+    # 4. Bilingual Form 15 EC (1980-2026): 1983 Sale, 1998 PACCS Mortgage (uncancelled), 2014 GPA by 2 sons only
+    build_ec_pdf(bdir / "04_subregistrar_ec_1980_2026.pdf", {
+        "sro": "SRO Kundrathur",
+        "sro_ta": "குன்றத்தூர்",
+        "cert_no": "EC/KDR/2026/009142",
+        "issue_date": "14-04-2026",
+        "period": "01-01-1980 to 31-03-2026",
+        "district": "Tiruvallur",
+        "district_ta": "திருவள்ளூர்",
+        "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
+        "village": "Kuthambakkam",
+        "village_ta": "குத்தம்பாக்கம்",
+        "survey_no": "Old S.No. 64/2 / Resurvey No. 108/3A",
+        "extent": "2.25 ஏக்கர் / Acres (per Doc 742/1983)",
+        "applicant": "V. Murugan",
+        "entries": [
+            {
+                "doc_no": "Doc 742/1983",
+                "reg_date": "11-03-1983",
+                "nature": "கிரயம் / Sale",
+                "executant": "1. K. Thiruvengadam",
+                "claimant": "1. P. Velayutham",
+                "vol_page": "Bk1 V512/88",
+                "value": "Rs. 48,000",
+                "survey_extent": "Old S.No. 64/2 | 2.25 Acres",
+                "remarks": "மூலப் பத்திரம் / Mother Conveyance",
+            },
+            {
+                "doc_no": "Doc 1105/1998",
+                "reg_date": "14-09-1998",
+                "nature": "சாதா அடமானம்\nSimple Mortgage",
+                "executant": "1. P. Velayutham",
+                "claimant": "1. Poonamallee Agricultural Co-op Society",
+                "vol_page": "Bk1 V1840/212",
+                "value": "Rs. 1,20,000",
+                "survey_extent": "S.No. 64/2 / 108/3A | 2.14 Acres",
+                "remarks": "ACTIVE - கடன் தீர்வு ரசீது பதிவு இல்லை (NO DISCHARGE)",
+            },
+            {
+                "doc_no": "Doc 2219/2014",
+                "reg_date": "07-05-2014",
+                "nature": "பொது அதிகாரப் பத்திரம்\nGeneral Power of Attorney",
+                "executant": "1. V. Murugan\n2. V. Kumar",
+                "claimant": "1. S. Gunasekaran (Broker / Agent)",
+                "vol_page": "Bk4 V318/44",
+                "value": "N/A (GPA)",
+                "survey_extent": "Resurvey 108/3A | 2.14 Acres",
+                "remarks": "Executed by 2 sons only - NOT CANCELLED IN EC",
+            },
+        ],
+        "summary_note": (
+            "தேடல் காலத்தில் 3 பதிவுகள் உள்ளன: 1983 கிரயம், 1998 கூட்டுறவு சங்க அடமானம் (ரத்து பதிவு இல்லை), "
+            "மற்றும் 2014 பொது அதிகாரப் பத்திரம் (ரத்து பதிவு இல்லை). பதிவு செய்யப்பட்ட பாகப்பிரிவினைப் பத்திரம் எதுவும் இல்லை."
+        ),
+        "skew": -0.75,
+        "degradation_mode": "aged_fold",
+    })
+
+    # 5. Worn FMB Sketch (Resurvey 108/3A, 2.14 Ac, North 109/1 Canal, East 108/3B Disputed Fence, Pencil Splits)
+    build_fmb_sketch_png(bdir / "05_fmb_boundary_sketch_worn.png", {
+        "title_bi": "புலப்படச் சுவடி (FMB SKETCH) — மறு அளவை எண். 108/3A (குத்தம்பாக்கம் கிராமம்)",
+        "district": "Tiruvallur",
+        "district_ta": "திருவள்ளூர்",
+        "taluk": "Poonamallee",
+        "taluk_ta": "பூந்தமல்லி",
+        "village": "Kuthambakkam",
+        "village_ta": "குத்தம்பாக்கம்",
+        "poly_pts": [(2.2, 2.2), (8.2, 2.4), (8.3, 7.1), (2.4, 7.0)],
+        "g_line": ((2.2, 2.2), (8.3, 7.1)),
+        "offsets": [(2.4, 7.0, 5.2, 4.6), (8.2, 2.4, 5.3, 4.6)],
+        "pencil_splits": [(5.2, 2.3, 5.3, 7.05), (5.25, 4.8, 8.25, 4.9)],
+        "pencil_labels": [
+            (3.75, 5.6, "Plot A (Pencil: Unapproved)"),
+            (6.8, 6.0, "Plot B / NE (0.45 Ac)\nR. Karthikeyan Fence"),
+            (6.8, 3.3, "Plot C (Pencil Split)"),
+        ],
+        "edge_labels": [
+            (5.3, 7.38, "வடக்கு (N): 118.4 m (592 Links)", 1),
+            (5.2, 2.0, "தெற்கு (S): 117.6 m", 1),
+            (8.62, 4.75, "கிழக்கு (E): 74.0 m", 89),
+            (1.9, 4.6, "மேற்கு (W): 72.8 m", 88),
+        ],
+        "center_pos": (5.2, 4.4),
+        "center_label": "மறு அளவை / S.No. 108/3A\nபரப்பளவு: 0.86.6 ஹெக்டேர் (2.14 ஏக்கர் / Acres)\n(பிரிவு கோடுகள் அங்கீகரிக்கப்படவில்லை)",
+        "neighbors": [
+            (5.3, 8.48, "வடக்கு / NORTH: ச.எண் 109/1 (பாசன வாய்க்கால் / Irrigation Canal)", False),
+            (5.2, 1.05, "தெற்கு / SOUTH: ஊராட்சி வண்டிப் பாதை (Panchayat Cart Track)", False),
+            (9.38, 4.75, "கிழக்கு / EAST\n108/3B (Disputed\nFence / Karthikeyan)", True),
+            (0.96, 4.6, "மேற்கு / WEST\n108/2 (Odai)", False),
+        ],
+        "surveyor_hand_note": "592x365 links = 0.86.6 Ha (2.14 Ac). NE fence dispute noted.",
+        "fold_horizontal": (0.33, 0.67),
+        "fold_vertical": (0.33, 0.67),
+        "ink_blotch": (340, 1290, 38),
+        "degradation_mode": "aged_fold",
+    })
+
+    # 6. Stacked Phone-Photo Scan: 2010 Unregistered Koorchit + 2017 Unregistered Sale Memo to R. Karthikeyan
+    build_stacked_koorchit_and_sale_memo_png(bdir / "06_unregistered_chain_koorchit_and_sale_memo.png", {
+        "top_title": "1. குடும்ப கூறுசீட்டு / UNREGISTERED KOORCHIT (2010)",
+        "top_underline": "UNREGISTERED KOORCHIT",
+        "top_lines": [
+            "தேதி / Date: 14-04-2010  |  கிராமம்: குத்தம்பாக்கம் (Kuthambakkam)  |  சர்வே எண்: 108/3A",
+            "காலஞ்சென்ற பி. வேலாயுதம் மகன்கள் வி. முருகன் மற்றும் வி. குமார் ஆகிய இருவரும் குடும்ப நிலம் 2.14 ஏக்கரை",
+            "சம பாகமாக (தலா 1.07 ஏக்கர்) வாய்மொழியாகப் பிரித்து அனுபவிப்பது என எழுதிக் கொண்ட குறிப்பு.",
+            "(Note: Signed by 2 brothers only; no stamp duty, no registration, other heirs not mentioned.)",
+        ],
+        "top_underlines": ["1.07 ஏக்கர்", "2 brothers only"],
+        "top_sigs": ["1. Sd/- V. Murugan (Eldest Son)", "2. Sd/- V. Kumar (Younger Son)"],
+        "bot_title": "2. தனியார் விற்பனை ஒப்பந்தம் மற்றும் ரசீது / PRIVATE SALE MEMO (2017)",
+        "bot_sub": "UNREGISTERED HAND-TO-HAND SALE AGREEMENT — RS. 9,00,000/- CASH RECEIPT",
+        "bot_lines": [
+            "தேதி / Date: 22-06-2017  |  இடம்: குத்தம்பாக்கம் (Kuthambakkam), சர்வே எண் 108/3A (வடகிழக்கு மூலை / NE Corner)",
+            "விற்பனையாளர் (Seller): வி. முருகன் (V. Murugan)  |  வாங்குபவர் (Buyer): ஆர். கார்த்திகேயன் (R. Karthikeyan)",
+            "மேற்படி நிலத்தில் வடகிழக்கு பகுதி 0.45 ஏக்கர் (45 சென்ட்) நிலத்தை ரூ. 9,00,000/- ரொக்கம் பெற்றுக் கொண்டு",
+            "கைமாற்றி ஒப்படைக்கப்பட்டது. எல்லைகள்: வடக்கு — கால்வாய் (Canal), கிழக்கு — சாலை (Road).",
+            "(Unregistered private cash receipt; no SRO registration and no co-heir consent attached.)",
+        ],
+        "bot_underlines": ["0.45 ஏக்கர்", "ரூ. 9,00,000/-", "Canal", "Road"],
+        "bot_sigs": ["Seller: Sd/- V. Murugan", "Buyer: Sd/- R. Karthikeyan"],
+    })
+
+    # 7. Death Certificate (2007) + Private Moneylender Demand Notice (2026)
+    build_death_and_moneylender_pdf(bdir / "07_death_cert_and_moneylender_notice.pdf", {
+        "death_reg_no": "D-2007-02-0194",
+        "death_issue_date": "02-07-2007",
+        "death_rows": [
+            ["இறந்தவர் பெயர் / Name of Deceased", "பி. வேலாயுதம் / P. Velayutham"],
+            ["தந்தை பெயர் / Father's Name", "பெரியசாமி கவுண்டர் / Periyasamy Gounder"],
+            ["இறந்த தேதி / Date of Death", "18-06-2007"],
+            ["இறந்த இடம் / Place of Death", "Kuthambakkam Village, Poonamallee Taluk, Tiruvallur"],
+            ["நிரந்தர முகவரி / Address", "9, West Mada Street, Kuthambakkam - 600124"],
+        ],
+        "death_cert_footer": "Certified under Section 12/17 of the Registration of Births & Deaths Act, 1969 — Town Panchayat / Village Register, Kuthambakkam.",
+        "death_office_short": "KUTHAMBAKKAM",
+        "death_office_full": "Registrar (Birth & Death), Kuthambakkam",
+        "lender_name": "K. THIRUMALAI FINANCE (PRIVATE LENDING)",
+        "lender_sub": "No. 42, Trunk Road, Poonamallee, Chennai - 600056  |  தனிநபர் கடன் கோரிக்கை அறிவிப்பு",
+        "notice_ref": "KTF/REC/2026/408",
+        "notice_date": "04-09-2026",
+        "notice_heading": "URGENT LOAN DEFAULT & DEED-CUSTODY RECOVERY DEMAND NOTICE",
+        "borrower_block": "1. V. Murugan, S/o Late P. Velayutham\n2. V. Kumar, S/o Late P. Velayutham, Kuthambakkam Village",
+        "notice_paragraphs": [
+            "WHEREAS you borrowed a hand-loan of Rs. 6,50,000/- (Rupees Six Lakhs Fifty Thousand Only) on 15-11-2024 "
+            "at an agreed interest rate of 3% per month (36% per annum), and deposited physical custody of the 1983 Sale Deed "
+            "(Doc No. 742/1983) because formal banks declined loan sanction against your unpartitioned ancestral title;",
+            "AND WHEREAS principal plus overdue interest has remained unpaid for 14 months despite repeated personal reminders. "
+            "Take notice that unless Rs. 6,50,000/- principal together with 36% p.a. accrued interest is settled within 15 days, "
+            "we shall initiate immediate recovery and possession enforcement against your claimed agricultural holding.",
+        ],
+        "loan_summary_rows": [
+            ["Principal Borrowed (15-11-2024)", "Rs. 6,50,000/-"],
+            ["Contracted Private Interest Rate", "3% per month (36% p.a.) — Overdue"],
+            ["Security Held in Private Custody", "Original/Copy Custody of Sale Deed Doc 742/1983 (Unregistered Pledge)"],
+        ],
+        "lender_short": "K. Thirumalai Finance",
+        "deed_custody_ref": "DOC 742/1983",
+    })
+
+    # 8. Lawyer Draft Family Notice (2026) + Rival Claim & Civil Suit O.S. 184/2025 Summary
+    build_lawyer_notice_and_suit_pdf(bdir / "08_lawyer_notice_and_rival_claim_suit.pdf", {
+        "advocate_name": "ADVOCATE R. NATARAJAN, B.Sc., B.L.",
+        "advocate_sub": "Poonamallee Bar Chamber  |  Draft Family Partition / Proposed Sale Notice",
+        "draft_date": "12-10-2026",
+        "draft_ref": "DRAFT/PNM/2026/77",
+        "draft_heading": "DRAFT LEGAL NOTICE — PROPOSED CONVEYANCE OF SURVEY NO. 108/3A",
+        "draft_paragraphs": [
+            "Under instructions from my client V. Murugan, S/o Late P. Velayutham of Kuthambakkam Village, notice is hereby "
+            "drafted for the proposed family partition/sale of agricultural land in Resurvey No. 108/3A (2.14 Acres).",
+            "As instructed solely by V. Murugan, the surviving local heirs participating in the proposed transfer are listed below. "
+            "Independent verification of all Class-I heirs and pending revenue/civil claims has not yet been completed.",
+        ],
+        "proposed_sellers_rows": [
+            ["Proposed Seller 1", "V. Murugan, S/o Late P. Velayutham (Kuthambakkam)"],
+            ["Proposed Seller 2", "V. Kumar, S/o Late P. Velayutham (Kuthambakkam)"],
+            ["Other Family Branches", "Not furnished by instructing client (no overseas/outstation consents attached)"],
+        ],
+        "advocate_short": "R. Natarajan, Adv.",
+        "suit_court_title": "IN THE COURT OF THE SUBORDINATE JUDGE, POONAMALLEE",
+        "suit_title": "RIVAL CLAIM OBJECTION & PENDING CIVIL SUIT SUMMARY",
+        "suit_ref_line": "O.S. No. 184 of 2025   |   Revenue Enquiry Ref: Na.Ka. 418/2025/A2 (Tahsildar, Poonamallee)",
+        "suit_meta_rows": [
+            ["Plaintiff / Rival Claimant", "R. Karthikeyan, S/o Rajendran"],
+            ["Defendants", "1. V. Murugan, 2. V. Kumar, 3. Tahsildar Poonamallee"],
+            ["Suit Schedule Property", "0.45 Acres (NE Portion) in Resurvey No. 108/3A, Kuthambakkam Village"],
+            ["Claim Basis", "Private Unregistered Sale Agreement / Cash Receipt dated 22-06-2017 (Rs. 9,00,000/-)"],
+            ["Parallel Revenue Proceeding", "Patta Objection & Boundary Demarcation Stay — Na.Ka. 418/2025/A2"],
+        ],
+        "suit_paragraphs": [
+            "1. Plaintiff R. Karthikeyan has instituted O.S. No. 184/2025 seeking declaration of possession and permanent injunction "
+            "over 0.45 Acres in the North-Eastern portion of Resurvey No. 108/3A based on the unregistered 2017 sale memo.",
+            "2. Concurrently, Tahsildar Poonamallee (Ref: Na.Ka. 418/2025/A2) has kept Patta mutation and FMB sub-division in abeyance "
+            "due to competing claims, missing co-heirs, and the sub-judice boundary dispute. Final ownership and partition determination "
+            "rests strictly with the Revenue Authorities and the Civil Court.",
+        ],
+        "tahsildar_ref": "Na.Ka. 418/2025/A2",
+    })
+
+    gt_d = {
+        "bundle_id": "bundle_d_heavily_entangled_estate",
+        "case_name": "Heavily Entangled Ancestral Estate — 19-Year Unmutated Title, Unregistered Chain Sale, GPA, Moneylender & Civil Suit",
+        "case_type": "HEAVILY_ENTANGLED_DISPUTED",
+        "language_detected": ["ta", "en"],
+        "jurisdiction": {
+            "state": "Tamil Nadu",
+            "district": "Tiruvallur",
+            "taluk": "Poonamallee",
+            "village": "Kuthambakkam",
+            "sro": "SRO Kundrathur",
+        },
+        "loan_application_context": {
+            "applicant_name": "V. Murugan",
+            "requested_loan_inr": 4500000,
+            "loan_purpose": "Collateralized Term Loan / Debt Consolidation",
+            "temenos_product_code": "TEM-TERM-SEC-04",
+        },
+        "canonical_property": {
+            "old_survey_number": "64/2",
+            "survey_number": "108/3A",
+            "patta_number": "412",
+            "extent_acres": 2.14,
+            "deed_extent_acres": 2.25,
+            "adangal_extent_acres": 2.10,
+            "extent_hectares": 0.866,
+            "boundaries": {
+                "north": "CONFLICT: 1983 Deed recites S.No. 64/1 (A. Gopalakrishnan) vs FMB & VAO record S.No. 109/1 (Irrigation Canal / Vaikkal)",
+                "south": "Panchayat Cart Track",
+                "east": "CONFLICT: 1983 Deed recites S.No. 65/3 (M. Rangasamy) vs FMB shows S.No. 108/3B (Disputed Fence / R. Karthikeyan) & 2017 Memo says Road",
+                "west": "S.No. 108/2 (Old 64/3) Odai / Stream",
+            },
+        },
+        "legal_heirs": [
+            {"name": "V. Murugan", "relationship": "Eldest Son", "status": "LIVING_RESIDENT", "consent_obtained": True},
+            {"name": "V. Kumar", "relationship": "Younger Son", "status": "LIVING_RESIDENT", "consent_obtained": True},
+            {
+                "name": "V. Lakshmi",
+                "relationship": "Daughter",
+                "status": "LIVING_ABSENT_DOMESTIC",
+                "consent_obtained": False,
+                "notes": "Settled in Bengaluru; omitted from 2010 Koorchit, 2014 GPA, and 2026 Advocate Notice.",
+            },
+            {
+                "name": "V. Senthil",
+                "relationship": "Son",
+                "status": "LIVING_ABSENT_OVERSEAS",
+                "consent_obtained": False,
+                "notes": "Working in Dubai, UAE; omitted from 2010 Koorchit, 2014 GPA, and 2026 Advocate Notice.",
+            },
+            {
+                "name": "S. Divya",
+                "relationship": "Granddaughter (Branch of predeceased son V. Shanmugam)",
+                "status": "LIVING_ABSENT_DOMESTIC",
+                "consent_obtained": False,
+                "notes": "Settled in Madurai; omitted heir branch.",
+            },
+        ],
+        "documents": [
+            {
+                "filename": "01_sro_sale_deed_1983_faded_scan.pdf",
+                "doc_type": "SALE_DEED",
+                "holder_silo": "DOCUMENT_WRITER_SUBREGISTRAR",
+                "issue_date": "1983-03-11",
+                "key_claims": {"doc_no": "742/1983", "vendee": "P. Velayutham", "old_survey_no": "64/2", "extent_acres": 2.25},
+            },
+            {
+                "filename": "02_taluk_patta_chitta_2025_unmutated.pdf",
+                "doc_type": "PATTA_CHITTA",
+                "holder_silo": "TALUK_OFFICE",
+                "issue_date": "2025-12-19",
+                "key_claims": {"patta_no": "412", "pattadar": "P. Velayudam", "resurvey_no": "108/3A", "extent_acres": 2.14, "kist_inr": 180.0, "mutated": False},
+            },
+            {
+                "filename": "03_vao_adangal_tamil_only_2025.png",
+                "doc_type": "VAO_ADANGAL",
+                "holder_silo": "VILLAGE_ACCOUNTANT",
+                "issue_date": "2025-12-22",
+                "key_claims": {"language": "ta_only", "owner_deceased_year": 2007, "extent_acres": 2.10, "unpaid_kist_inr": 540, "rival_claimant": "R. Karthikeyan"},
+            },
+            {
+                "filename": "04_subregistrar_ec_1980_2026.pdf",
+                "doc_type": "ENCUMBRANCE_CERTIFICATE",
+                "holder_silo": "DOCUMENT_WRITER_SUBREGISTRAR",
+                "issue_date": "2026-04-14",
+                "key_claims": {"active_mortgage_doc": "1105/1998", "active_gpa_doc": "2219/2014", "partition_deed_found": False},
+            },
+            {
+                "filename": "05_fmb_boundary_sketch_worn.png",
+                "doc_type": "FMB_SKETCH",
+                "holder_silo": "TALUK_OFFICE",
+                "issue_date": "2025-12-19",
+                "key_claims": {"resurvey_no": "108/3A", "extent_acres": 2.14, "north_neighbor": "109/1 Canal", "east_neighbor": "108/3B Disputed Fence"},
+            },
+            {
+                "filename": "06_unregistered_chain_koorchit_and_sale_memo.png",
+                "doc_type": "UNREGISTERED_CHAIN_MEMO",
+                "holder_silo": "FAMILY_LAWYER",
+                "issue_date": "2017-06-22",
+                "key_claims": {"koorchit_year": 2010, "sale_memo_year": 2017, "partial_extent_acres": 0.45, "cash_inr": 900000, "buyer": "R. Karthikeyan"},
+            },
+            {
+                "filename": "07_death_cert_and_moneylender_notice.pdf",
+                "doc_type": "DEATH_CERT_AND_PRIVATE_NOTICE",
+                "holder_silo": "FAMILY_LAWYER",
+                "issue_date": "2026-09-04",
+                "key_claims": {"death_date": "2007-06-18", "lender": "K. Thirumalai Finance", "principal_inr": 650000, "interest_pa_pct": 36},
+            },
+            {
+                "filename": "08_lawyer_notice_and_rival_claim_suit.pdf",
+                "doc_type": "LAWYER_NOTICE_AND_CIVIL_SUIT",
+                "holder_silo": "FAMILY_LAWYER",
+                "issue_date": "2026-10-12",
+                "key_claims": {"suit_no": "O.S. 184/2025", "tahsildar_ref": "Na.Ka. 418/2025/A2", "proposed_sellers_count": 2},
+            },
+        ],
+        "discrepancies": [
+            {
+                "discrepancy_id": "DISC-D-01",
+                "category": "UNMUTATED_DECEASED_PATTADAR",
+                "severity": "CRITICAL",
+                "resolution_track": "REVENUE_AUTHORITY_DECISION",
+                "summary": "19-year unmutated deceased pattadar: P. Velayutham died on 18-06-2007, yet 2025 Patta No. 412 still stands in his name without legal heir mutation.",
+                "conflicting_sources": ["02_taluk_patta_chitta_2025_unmutated.pdf", "03_vao_adangal_tamil_only_2025.png", "07_death_cert_and_moneylender_notice.pdf"],
+                "remediation_action": "Obtain formal Legal Heirship Certificate covering all 5 heirs/branches and await Tahsildar mutation order post-enquiry.",
+            },
+            {
+                "discrepancy_id": "DISC-D-02",
+                "category": "SURVEY_RESURVEY_CORRELATION_GAP",
+                "severity": "HIGH",
+                "resolution_track": "REVENUE_AUTHORITY_DECISION",
+                "summary": "Unbridged Old Survey No. 64/2 (1983 Sale Deed) vs Resurvey No. 108/3A (2025 Patta, VAO Adangal, FMB) with no A-Register correlation certificate.",
+                "conflicting_sources": ["01_sro_sale_deed_1983_faded_scan.pdf", "02_taluk_patta_chitta_2025_unmutated.pdf", "05_fmb_boundary_sketch_worn.png"],
+                "remediation_action": "Obtain certified A-Register Old-to-New Survey Correlation Statement from Poonamallee Taluk Office.",
+            },
+            {
+                "discrepancy_id": "DISC-D-03",
+                "category": "AREA_EXTENT_DRIFT",
+                "severity": "HIGH",
+                "resolution_track": "REVENUE_AUTHORITY_DECISION",
+                "summary": "Three-way extent conflict: 2.25 Acres (1983 Sale Deed) vs 2.14 Acres (2025 Patta & FMB) vs 2.10 Acres (2025 Tamil VAO Adangal), plus 0.45-acre informal carve-out.",
+                "conflicting_sources": ["01_sro_sale_deed_1983_faded_scan.pdf", "02_taluk_patta_chitta_2025_unmutated.pdf", "03_vao_adangal_tamil_only_2025.png"],
+                "remediation_action": "Conduct Taluk Surveyor measurement under TN Survey & Boundaries Act, 1923 once stay is lifted.",
+            },
+            {
+                "discrepancy_id": "DISC-D-04",
+                "category": "NAME_SPELLING_MISMATCH",
+                "severity": "MEDIUM",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "Transliteration mismatch: 'P. Velayutham' in 1983 Sale Deed, EC & Death Cert vs 'P. Velayudam' in 2025 Patta No. 412.",
+                "conflicting_sources": ["01_sro_sale_deed_1983_faded_scan.pdf", "02_taluk_patta_chitta_2025_unmutated.pdf", "07_death_cert_and_moneylender_notice.pdf"],
+                "remediation_action": "File sworn identity affidavit reconciling English spelling during Tahsildar mutation proceedings.",
+            },
+            {
+                "discrepancy_id": "DISC-D-05",
+                "category": "MISSING_HEIR_BRANCH",
+                "severity": "CRITICAL",
+                "resolution_track": "CIVIL_COURT_MATTER",
+                "summary": "3 of 5 legal heirs omitted across 2010 Koorchit, 2014 GPA, and 2026 Draft Advocate Notice: V. Lakshmi (Bengaluru, domestic absent), V. Senthil (Dubai, overseas absent), and S. Divya (Madurai, granddaughter via predeceased son V. Shanmugam).",
+                "conflicting_sources": ["06_unregistered_chain_koorchit_and_sale_memo.png", "04_subregistrar_ec_1980_2026.pdf", "08_lawyer_notice_and_rival_claim_suit.pdf"],
+                "remediation_action": "Join all 5 Class-I heirs/branches in a registered Partition Deed or final Civil Court partition decree.",
+            },
+            {
+                "discrepancy_id": "DISC-D-06",
+                "category": "BOUNDARY_NEIGHBOR_CONFLICT",
+                "severity": "CRITICAL",
+                "resolution_track": "REVENUE_AUTHORITY_DECISION",
+                "summary": "Multi-boundary conflict: North recites S.No. 64/1 (A. Gopalakrishnan) in 1983 Deed vs S.No. 109/1 (Irrigation Canal) in FMB & VAO; East recites S.No. 65/3 (M. Rangasamy) vs FMB 108/3B (Disputed Fence) vs 2017 Memo 'Road'.",
+                "conflicting_sources": ["01_sro_sale_deed_1983_faded_scan.pdf", "05_fmb_boundary_sketch_worn.png", "03_vao_adangal_tamil_only_2025.png", "06_unregistered_chain_koorchit_and_sale_memo.png"],
+                "remediation_action": "Resolve boundary demarcation via Taluk Head Surveyor enquiry (Na.Ka. 418/2025/A2) and Civil Court.",
+            },
+            {
+                "discrepancy_id": "DISC-D-07",
+                "category": "UNRELEASED_MORTGAGE_ENCUMBRANCE",
+                "severity": "CRITICAL",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "Uncancelled 1998 Simple Mortgage (Doc 1105/1998) to Poonamallee Agricultural Co-op Society (Rs. 1,20,000/-) with no Discharge Receipt in EC, plus Rs. 540/- unpaid kist arrears.",
+                "conflicting_sources": ["04_subregistrar_ec_1980_2026.pdf", "03_vao_adangal_tamil_only_2025.png"],
+                "remediation_action": "Settle cooperative society dues, register Discharge Receipt at SRO Kundrathur, and pay Rs. 540 kist arrears.",
+            },
+            {
+                "discrepancy_id": "DISC-D-08",
+                "category": "UNAUTHORIZED_GPA_OR_PARTIAL_SALE",
+                "severity": "CRITICAL",
+                "resolution_track": "CIVIL_COURT_MATTER",
+                "summary": "Uncancelled 2014 General Power of Attorney (Doc 2219/2014) to broker S. Gunasekaran executed by only 2 of 5 heirs without authority over co-heirs' shares.",
+                "conflicting_sources": ["04_subregistrar_ec_1980_2026.pdf", "08_lawyer_notice_and_rival_claim_suit.pdf"],
+                "remediation_action": "Revoke/cancel registered GPA Doc 2219/2014 at SRO Kundrathur before any valid conveyance.",
+            },
+            {
+                "discrepancy_id": "DISC-D-09",
+                "category": "UNREGISTERED_CHAIN_TRANSFER",
+                "severity": "CRITICAL",
+                "resolution_track": "CIVIL_COURT_MATTER",
+                "summary": "Unregistered 2010 Koorchit and 2017 hand-to-hand cash sale memo (Rs. 9,00,000/- for 0.45 Acres NE corner) from V. Murugan to R. Karthikeyan lack stamp registration and co-heir consent.",
+                "conflicting_sources": ["06_unregistered_chain_koorchit_and_sale_memo.png", "04_subregistrar_ec_1980_2026.pdf"],
+                "remediation_action": "Adjudicate validity/refund/settlement of the unregistered 2017 sale memo inside O.S. No. 184/2025.",
+            },
+            {
+                "discrepancy_id": "DISC-D-10",
+                "category": "INFORMAL_CREDIT_PRESSURE",
+                "severity": "HIGH",
+                "resolution_track": "ADMINISTRATIVE_OR_CONSENSUAL",
+                "summary": "2026 private moneylender demand notice (K. Thirumalai Finance) claiming Rs. 6,50,000/- principal + 36% p.a. interest with physical custody pledge of 1983 deed copy.",
+                "conflicting_sources": ["07_death_cert_and_moneylender_notice.pdf"],
+                "remediation_action": "Obtain formal payoff ledger, redeem custody of 1983 deed documents, and settle under TN Prohibition of Charging Exorbitant Interest Act guidelines.",
+            },
+            {
+                "discrepancy_id": "DISC-D-11",
+                "category": "RIVAL_OWNERSHIP_CLAIM_COURT",
+                "severity": "CRITICAL",
+                "resolution_track": "CIVIL_COURT_MATTER",
+                "summary": "Active civil litigation (O.S. No. 184/2025, Sub-Court Poonamallee) and stayed revenue enquiry (Na.Ka. 418/2025/A2) by rival claimant R. Karthikeyan over 0.45 Acres NE portion.",
+                "conflicting_sources": ["08_lawyer_notice_and_rival_claim_suit.pdf", "05_fmb_boundary_sketch_worn.png", "03_vao_adangal_tamil_only_2025.png"],
+                "remediation_action": "Final title and possession must be determined by Sub-Court Poonamallee (O.S. 184/2025) and Tahsildar revenue order.",
+            },
+        ],
+        "readiness_assessment": {
+            "overall_status": "AUTHORITY_ESCALATION_REQUIRED",
+            "fair_sale_readiness": "BLOCKED",
+            "inheritance_readiness": "BLOCKED",
+            "bank_pledge_readiness": "REJECTED",
+            "dispute_delay_risk": "CRITICAL_HIGH",
+            "resolution_path": [
+                "Escalate to Civil Court (O.S. No. 184/2025, Sub-Court Poonamallee) & Tahsildar Enquiry (Na.Ka. 418/2025/A2) for rival claim and boundary adjudication.",
+                "Implead/obtain formal participation of all 5 Class-I heirs/branches (including V. Lakshmi in Bengaluru, V. Senthil in Dubai, and S. Divya in Madurai).",
+                "Cancel unrevoked 2014 GPA (Doc 2219/2014) and discharge 1998 Cooperative Society mortgage (Doc 1105/1998) + pay Rs. 540 kist arrears.",
+                "Redeem 1983 deed custody from private lender (K. Thirumalai Finance) and obtain Taluk Surveyor A-Register correlation (64/2 -> 108/3A).",
+            ],
+        },
+        "expected_outcome": {
+            "discrepancy_count": 11,
+            "collateral_status": "COLLATERAL_REJECT",
+            "bankability_score": 16,
+            "temenos_collateral_bridge": {
+                "collateralDecision": "REJECT",
+                "riskGrade": "E-REJECT",
+                "ltvCapPercent": 0,
+                "blockingConditions": [
+                    "Active civil suit (O.S. 184/2025) & stayed Tahsildar enquiry (Na.Ka. 418/2025/A2)",
+                    "19-year unmutated deceased owner (P. Velayutham died 2007) with 3 omitted heirs/branches",
+                    "Unregistered 2010 Koorchit & 2017 partial sale memo (0.45 Ac) to rival claimant",
+                    "Uncancelled 2014 GPA by 2 sons & uncancelled 1998 cooperative mortgage",
+                    "Old Survey 64/2 vs Resurvey 108/3A correlation gap & North/East boundary conflicts",
+                    "Private moneylender 36% p.a. demand & deed custody pledge",
+                ],
+            },
+        },
+    }
+    with open(bdir / "ground_truth.json", "w", encoding="utf-8") as f:
+        json.dump(gt_d, f, indent=2)
+
+
 def main() -> None:
     print("Generating Bundle A (Unpartitioned Estate)...")
     generate_bundle_a()
@@ -2604,12 +3857,14 @@ def main() -> None:
     generate_bundle_b()
     print("Generating Bundle C (Clean Title Control)...")
     generate_bundle_c()
+    print("Generating Bundle D (Heavily Entangled Estate)...")
+    generate_bundle_d()
     if LOCKED_FILES:
         print("\n=== LOCKED FILES ENCOUNTERED (NOT OVERWRITTEN) ===")
         for fp, err in LOCKED_FILES:
             print(f"LOCKED: {fp} | {err}")
         sys.exit(2)
-    print("All 3 bundles generated successfully.")
+    print("All 4 bundles generated successfully.")
 
 
 if __name__ == "__main__":

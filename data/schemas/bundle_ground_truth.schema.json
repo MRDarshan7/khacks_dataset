@@ -17,7 +17,11 @@
   "properties": {
     "bundle_id": { "type": "string" },
     "case_name": { "type": "string" },
-    "case_type": { "type": "string", "enum": ["UNPARTITIONED_ESTATE", "BOUNDARY_DRIFT", "CLEAN_CONTROL"] },
+    "case_type": { "type": "string", "enum": ["UNPARTITIONED_ESTATE", "BOUNDARY_DRIFT", "CLEAN_CONTROL", "HEAVILY_ENTANGLED_DISPUTED"] },
+    "language_detected": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "jurisdiction": {
       "type": "object",
       "required": ["state", "district", "taluk", "village", "sro"],
@@ -68,7 +72,7 @@
         "properties": {
           "name": { "type": "string" },
           "relationship": { "type": "string" },
-          "status": { "type": "string", "enum": ["LIVING_RESIDENT", "LIVING_ABSENT_OVERSEAS", "DECEASED", "SOLE_OWNER"] },
+          "status": { "type": "string", "enum": ["LIVING_RESIDENT", "LIVING_ABSENT_DOMESTIC", "LIVING_ABSENT_OVERSEAS", "DECEASED", "SOLE_OWNER"] },
           "consent_obtained": { "type": "boolean" },
           "notes": { "type": "string" }
         }
@@ -82,6 +86,10 @@
         "properties": {
           "filename": { "type": "string" },
           "doc_type": { "type": "string" },
+          "holder_silo": {
+            "type": "string",
+            "enum": ["DOCUMENT_WRITER_SUBREGISTRAR", "TALUK_OFFICE", "VILLAGE_ACCOUNTANT", "FAMILY_LAWYER"]
+          },
           "issue_date": { "type": "string" },
           "key_claims": { "type": "object" }
         }
@@ -103,14 +111,34 @@
               "ABSENT_CO_HEIR_UNPARTITIONED",
               "UNRELEASED_MORTGAGE_ENCUMBRANCE",
               "SURVEY_RESURVEY_CORRELATION_GAP",
-              "BOUNDARY_NEIGHBOR_CONFLICT"
+              "BOUNDARY_NEIGHBOR_CONFLICT",
+              "UNREGISTERED_CHAIN_TRANSFER",
+              "UNAUTHORIZED_GPA_OR_PARTIAL_SALE",
+              "INFORMAL_CREDIT_PRESSURE",
+              "RIVAL_OWNERSHIP_CLAIM_COURT",
+              "MISSING_HEIR_BRANCH"
             ]
           },
           "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] },
+          "resolution_track": {
+            "type": "string",
+            "enum": ["ADMINISTRATIVE_OR_CONSENSUAL", "REVENUE_AUTHORITY_DECISION", "CIVIL_COURT_MATTER"]
+          },
           "summary": { "type": "string" },
           "conflicting_sources": { "type": "array", "items": { "type": "string" } },
           "remediation_action": { "type": "string" }
         }
+      }
+    },
+    "readiness_assessment": {
+      "type": "object",
+      "properties": {
+        "overall_status": { "type": "string" },
+        "fair_sale_readiness": { "type": "string" },
+        "inheritance_readiness": { "type": "string" },
+        "bank_pledge_readiness": { "type": "string" },
+        "dispute_delay_risk": { "type": "string" },
+        "resolution_path": { "type": "array", "items": { "type": "string" } }
       }
     },
     "expected_outcome": {
